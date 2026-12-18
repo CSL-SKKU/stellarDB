@@ -1,0 +1,802 @@
+diff --git a/Makefile b/Makefile
+index 11f6af7..f6d8d25 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,14 +1,34 @@
+ CC=clang  #If you use GCC, add -fno-strict-aliasing to the CFLAGS because the Google BTree does weird stuff
+ #CFLAGS=-Wall -O0 -ggdb3
+-CFLAGS=-O2 -ggdb3 -Wall
++CFLAGS=-O2 -ggdb3 -Wall -fdebug-prefix-map="$(CURDIR)"=.
+ 
+ CXX=clang++
+ CXXFLAGS= ${CFLAGS} -std=c++11
+ 
+ LDLIBS=-lm -lpthread -lstdc++
+ 
++BENCH ?= ycsb_c_zipfian
++CACHE_GIB ?= 8
++ITEMS ?= 100000000
++INJECTORS ?= 4
++API ?= YCSB
++
++CFLAGS += -DCACHE_GIB=$(CACHE_GIB)
++main.o: CPPFLAGS += -DSELECTED_BENCH=$(BENCH) -DITEMS=$(ITEMS) -DINJECTORS=$(INJECTORS) -DAPI=$(API) $(if $(FIG11),-DFIG11)
++
++# These two objects depend on the per-binary settings.
++.PHONY: FORCE
++main.o pagecache.o: FORCE
++
++ifeq ($(WITH_DBBENCH),1)
++CFLAGS += -DWITH_DBBENCH
++DB_WORKLOAD = workload-dbbench.o
++DB_GENERATOR = db_bench.o
++workload-dbbench.o: CFLAGS += -O0
++endif
++
+ INDEXES_OBJ=indexes/rbtree.o indexes/rax.o indexes/art.o indexes/btree.o
+-MAIN_OBJ=main.o slab.o freelist.o ioengine.o pagecache.o stats.o random.o slabworker.o workload-common.o workload-ycsb.o workload-production.o utils.o in-memory-index-rbtree.o in-memory-index-rax.o in-memory-index-art.o in-memory-index-btree.o ${INDEXES_OBJ}
++MAIN_OBJ=main.o slab.o freelist.o ioengine.o pagecache.o stats.o random.o slabworker.o workload-common.o workload-ycsb.o $(DB_WORKLOAD) workload-production.o utils.o in-memory-index-rbtree.o in-memory-index-rax.o in-memory-index-art.o in-memory-index-btree.o $(DB_GENERATOR) ${INDEXES_OBJ}
+ MICROBENCH_OBJ=microbench.o random.o stats.o utils.o ${INDEXES_OBJ}
+ BENCH_OBJ=benchcomponents.o pagecache.o random.o $(INDEXES_OBJ)
+ 
+diff --git a/db_bench.cc b/db_bench.cc
+new file mode 100644
+index 0000000..e8d02a4
+--- /dev/null
++++ b/db_bench.cc
+@@ -0,0 +1,304 @@
++#include "db_bench.h"
++
++#include <iostream>
++#include <random>
++#include <cassert>
++#include <chrono>
++
++extern "C" {
++static double read_random_exp_range_ = 0.0;
++
++struct KeyrangeUnit {
++  int64_t keyrange_start;
++  int64_t keyrange_access;
++  int64_t keyrange_keys;
++};
++// A good 64-bit random number generator based on std::mt19937_64
++class Random64 {
++ private:
++  std::mt19937_64 generator_;
++
++ public:
++  explicit Random64(uint64_t s) : generator_(s) {}
++
++  // Generates the next random number
++  uint64_t Next() { return generator_(); }
++
++  // Returns a uniformly distributed value in the range [0..n-1]
++  // REQUIRES: n > 0
++  uint64_t Uniform(uint64_t n) {
++    return std::uniform_int_distribution<uint64_t>(0, n - 1)(generator_);
++  }
++
++  // Randomly returns true ~"1/n" of the time, and false otherwise.
++  // REQUIRES: n > 0
++  bool OneIn(uint64_t n) { return Uniform(n) == 0; }
++
++  // Skewed: pick "base" uniformly from range [0,max_log] and then
++  // return "base" random bits.  The effect is to pick a number in the
++  // range [0,2^max_log-1] with exponential bias towards smaller numbers.
++  uint64_t Skewed(int max_log) {
++    return Uniform(uint64_t(1) << Uniform(max_log + 1));
++  }
++};
++
++// Decide the ratio of different query types
++  // 0 Get, 1 Put, 2 Seek, 3 SeekForPrev, 4 Delete, 5 SingleDelete, 6 merge
++  class QueryDecider {
++   public:
++    std::vector<int> type_;
++    std::vector<double> ratio_;
++    int range_;
++
++    QueryDecider() = default;
++    ~QueryDecider() = default;
++
++    int Initiate(std::vector<double> ratio_input) {
++      int range_max = 1000;
++      double sum = 0.0;
++      for (auto& ratio : ratio_input) {
++        sum += ratio;
++      }
++      range_ = 0;
++      for (auto& ratio : ratio_input) {
++        range_ += static_cast<int>(ceil(range_max * (ratio / sum)));
++        type_.push_back(range_);
++        ratio_.push_back(ratio / sum);
++      }
++      return 0;
++    }
++
++    int GetType(int64_t rand_num) {
++      if (rand_num < 0) {
++        rand_num = rand_num * (-1);
++      }
++      assert(range_ != 0);
++      int pos = static_cast<int>(rand_num % range_);
++      for (int i = 0; i < static_cast<int>(type_.size()); i++) {
++        if (pos < type_[i]) {
++          return i;
++        }
++      }
++      return 0;
++    }
++  };
++
++// From our observations, the prefix hotness (key-range hotness) follows
++// the two-term-exponential distribution: f(x) = a*exp(b*x) + c*exp(d*x).
++// However, we cannot directly use the inverse function to decide a
++// key-range from a random distribution. To achieve it, we create a list of
++// KeyrangeUnit, each KeyrangeUnit occupies a range of integers whose size is
++// decided based on the hotness of the key-range. When a random value is
++// generated based on uniform distribution, we map it to the KeyrangeUnit Vec
++// and one KeyrangeUnit is selected. The probability of a  KeyrangeUnit being
++// selected is the same as the hotness of this KeyrangeUnit. After that, the
++// key can be randomly allocated to the key-range of this KeyrangeUnit, or we
++// can based on the power distribution (y=ax^b) to generate the offset of
++// the key in the selected key-range. In this way, we generate the keyID
++// based on the hotness of the prefix and also the key hotness distribution.
++class GenerateTwoTermExpKeys {
++ public:
++  // Avoid uninitialized warning-as-error in some compilers
++  int64_t keyrange_rand_max_ = 0;
++  int64_t keyrange_size_ = 0;
++  int64_t keyrange_num_ = 0;
++  std::vector<KeyrangeUnit> keyrange_set_;
++
++  // Initiate the KeyrangeUnit vector and calculate the size of each
++  // KeyrangeUnit.
++  int InitiateExpDistribution(int64_t total_keys, int range_num,
++                              double prefix_a, double prefix_b, double prefix_c,
++                              double prefix_d) {
++    int64_t amplify = 0;
++    int64_t keyrange_start = 0;
++    if (range_num <= 0) {
++      keyrange_num_ = 1;
++    } else {
++      keyrange_num_ = range_num;
++    }
++    keyrange_size_ = total_keys / keyrange_num_;
++
++    // Calculate the key-range shares size based on the input parameters
++    for (int64_t pfx = keyrange_num_; pfx >= 1; pfx--) {
++      // Step 1. Calculate the probability that this key range will be
++      // accessed in a query. It is based on the two-term expoential
++      // distribution
++      double keyrange_p = prefix_a * std::exp(prefix_b * pfx) +
++                          prefix_c * std::exp(prefix_d * pfx);
++      if (keyrange_p < std::pow(10.0, -16.0)) {
++        keyrange_p = 0.0;
++      }
++      // Step 2. Calculate the amplify
++      // In order to allocate a query to a key-range based on the random
++      // number generated for this query, we need to extend the probability
++      // of each key range from [0,1] to [0, amplify]. Amplify is calculated
++      // by 1/(smallest key-range probability). In this way, we ensure that
++      // all key-ranges are assigned with an Integer that  >=0
++      if (amplify == 0 && keyrange_p > 0) {
++        amplify = static_cast<int64_t>(std::floor(1 / keyrange_p)) + 1;
++      }
++
++      // Step 3. For each key-range, we calculate its position in the
++      // [0, amplify] range, including the start, the size (keyrange_access)
++      KeyrangeUnit p_unit;
++      p_unit.keyrange_start = keyrange_start;
++      if (0.0 >= keyrange_p) {
++        p_unit.keyrange_access = 0;
++      } else {
++        p_unit.keyrange_access =
++            static_cast<int64_t>(std::floor(amplify * keyrange_p));
++      }
++      p_unit.keyrange_keys = keyrange_size_;
++      keyrange_set_.push_back(p_unit);
++      keyrange_start += p_unit.keyrange_access;
++      // std::cout << "start: " << keyrange_start << "\n";
++    }
++    keyrange_rand_max_ = keyrange_start;
++
++    // Step 4. Shuffle the key-ranges randomly
++    // Since the access probability is calculated from small to large,
++    // If we do not re-allocate them, hot key-ranges are always at the end
++    // and cold key-ranges are at the begin of the key space. Therefore, the
++    // key-ranges are shuffled and the rand seed is only decide by the
++    // key-range hotness distribution. With the same distribution parameters
++    // the shuffle results are the same.
++    Random64 rand_loca(keyrange_rand_max_);
++    for (int64_t i = 0; i < range_num; i++) {
++      int64_t pos = rand_loca.Next() % range_num;
++      assert(i >= 0 && i < static_cast<int64_t>(keyrange_set_.size()) &&
++             pos >= 0 && pos < static_cast<int64_t>(keyrange_set_.size()));
++      std::swap(keyrange_set_[i], keyrange_set_[pos]);
++    }
++
++    // Step 5. Recalculate the prefix start postion after shuffling
++    int64_t offset = 0;
++    for (auto &p_unit : keyrange_set_) {
++      p_unit.keyrange_start = offset;
++      offset += p_unit.keyrange_access;
++    }
++
++    return 0;
++  }
++
++  // Generate the Key ID according to the input ini_rand and key distribution
++  int64_t DistGetKeyID(int64_t ini_rand, double key_dist_a, double key_dist_b) {
++    int64_t keyrange_rand = ini_rand % keyrange_rand_max_;
++
++    // Calculate and select one key-range that contains the new key
++    int64_t start = 0, end = static_cast<int64_t>(keyrange_set_.size());
++    while (start + 1 < end) {
++      int64_t mid = start + (end - start) / 2;
++      assert(mid >= 0 && mid < static_cast<int64_t>(keyrange_set_.size()));
++      if (keyrange_rand < keyrange_set_[mid].keyrange_start) {
++        end = mid;
++      } else {
++        start = mid;
++      }
++    }
++    int64_t keyrange_id = start;
++
++    // Select one key in the key-range and compose the keyID
++    int64_t key_offset = 0, key_seed;
++    if (key_dist_a == 0.0 || key_dist_b == 0.0) {
++      key_offset = ini_rand % keyrange_size_;
++    } else {
++      double u =
++          static_cast<double>(ini_rand % keyrange_size_) / keyrange_size_;
++      key_seed = static_cast<int64_t>(
++          ceil(std::pow((u / key_dist_a), (1 / key_dist_b))));
++      Random64 rand_key(key_seed);
++      key_offset = rand_key.Next() % keyrange_size_;
++    }
++    // std::cout << "rand: " << keyrange_rand_max_ << "\n";
++    return keyrange_size_ * keyrange_id + key_offset;
++  }
++};
++
++static Random64 *my_rand;
++
++void init_rand(void) {
++  my_rand =
++      new Random64(std::chrono::system_clock::now().time_since_epoch().count());
++}
++
++void *create_rand_seed(uint64_t s) {
++  Random64 *rand = new Random64(s);
++  return rand;
++}
++
++uint64_t rand_next_seed(uint64_t key_seed) {
++  Random64 rand_key(key_seed);
++  return rand_key.Next();
++}
++
++uint64_t rand_next(void) {
++  // return static_cast<Random64 *> (rand)->Next();
++  return my_rand->Next();
++}
++
++void *init_exp_prefix(int64_t total_keys, int range_num, double prefix_a,
++                      double prefix_b, double prefix_c, double prefix_d) {
++  GenerateTwoTermExpKeys *gen_exp = new GenerateTwoTermExpKeys();
++  gen_exp->InitiateExpDistribution(total_keys, range_num, prefix_a, prefix_b,
++                                   prefix_c, prefix_d);
++  return gen_exp;
++  // p = static_cast<void *>(gen_exp);
++  // std::cout << p << "\n";
++  // return;
++}
++
++void *init_query(double mix_get_ratio, double mix_put_ratio, double mix_scan_ratio) {
++  QueryDecider *query = new QueryDecider();
++  std::vector<double> ratio{mix_get_ratio, mix_put_ratio, mix_scan_ratio};
++  query->Initiate(ratio);
++  return query;
++}
++
++int query_get_type(void *query, int64_t rand_num) {
++  return static_cast<QueryDecider *>(query)->GetType(rand_num);
++}
++
++int64_t prefix_get_key(void *gen_exp, int64_t ini_rand, double key_dist_a,
++                       double key_dist_b) {
++  return static_cast<GenerateTwoTermExpKeys *>(gen_exp)->DistGetKeyID(
++      ini_rand, key_dist_a, key_dist_b);
++}
++
++int64_t GetRandomKey(void *r, int64_t num) {
++  Random64 *rand = static_cast<Random64 *>(r);
++  uint64_t rand_int = rand->Next();
++  int64_t key_rand;
++  if (read_random_exp_range_ == 0) {
++    key_rand = rand_int % num;
++  } else {
++    const uint64_t kBigInt = static_cast<uint64_t>(1U) << 62;
++    long double order = -static_cast<long double>(rand_int % kBigInt) /
++                        static_cast<long double>(kBigInt) *
++                        read_random_exp_range_;
++    long double exp_ran = std::exp(order);
++    uint64_t rand_num =
++        static_cast<int64_t>(exp_ran * static_cast<long double>(num));
++    // Map to a different number to avoid locality.
++    const uint64_t kBigPrime = 0x5bd1e995;
++    // Overflow is like %(2^64). Will have little impact of results.
++    key_rand = static_cast<int64_t>((rand_num * kBigPrime) % num);
++  }
++  return key_rand;
++}
++
++int64_t ParetoCdfInversion(double u, double theta, double k, double sigma) {
++  double ret;
++  if (k == 0.0) {
++    ret = theta - sigma * std::log(u);
++  } else {
++    ret = theta + sigma * (std::pow(u, -1 * k) - 1) / k;
++  }
++  return static_cast<int64_t>(ceil(ret));
++}
++
++int64_t PowerCdfInversion(double u, double a, double b) {
++  double ret;
++  ret = std::pow((u / a), (1 / b));
++  return static_cast<int64_t>(ceil(ret));
++}
++}
+diff --git a/db_bench.h b/db_bench.h
+new file mode 100644
+index 0000000..e5a38ab
+--- /dev/null
++++ b/db_bench.h
+@@ -0,0 +1,28 @@
++#ifndef DBBENCH_H
++#define DBBENCH_H
++
++#include "headers.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++int64_t GetRandomKey(void *rand, int64_t num);
++int64_t ParetoCdfInversion(double u, double theta, double k, double sigma);
++int64_t PowerCdfInversion(double u, double a, double b);
++
++void *init_exp_prefix(int64_t total_keys, int range_num, double prefix_a,
++                      double prefix_b, double prefix_c, double prefix_d);
++void *init_query(double mix_get_ratio, double mix_put_ratio, double mix_scan_ratio);
++int64_t prefix_get_key(void *gen_exp, int64_t ini_rand, double key_dist_a,
++                       double key_dist_b);
++int query_get_type(void *query, int64_t rand_num);
++
++void init_rand(void);
++void *create_rand_seed(uint64_t s);
++uint64_t rand_next_seed(uint64_t key_seed);
++uint64_t rand_next(void);
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/ioengine.c b/ioengine.c
+index d8d02b4..ae3354d 100644
+--- a/ioengine.c
++++ b/ioengine.c
+@@ -26,6 +26,8 @@
+ /*
+  * Non asynchronous calls to ease some things
+  */
++int cache_hit = 0;
++
+ static __thread char *disk_data;
+ void *safe_pread(int fd, off_t offset) {
+    if(!disk_data)
+@@ -124,7 +126,6 @@ static void worker_do_io(struct io_context *ctx) {
+                                        //        complete ios
+                                        //        (old value written to disk)
+ 
+-      add_time_in_payload(callback, 3);
+    }
+ 
+    // Submit requests to the kernel
+@@ -159,12 +160,14 @@ char *read_page_async(struct slab_callback *callback) {
+    alread_used = get_page(get_pagecache(callback->slab->ctx), hash, &disk_page, &lru_entry);
+    callback->lru_entry = lru_entry;
+    if(lru_entry->contains_data) {   // content is cached already
++      __sync_add_and_fetch(&cache_hit, 1);
+       callback->io_cb(callback);       // call the callback directly
+       return disk_page;
+    }
+ 
+    if(alread_used) { // Somebody else is already prefetching the same page!
+       struct linked_callbacks *linked_cb = malloc(sizeof(*linked_cb));
++      __sync_add_and_fetch(&cache_hit, 1);
+       linked_cb->callback = callback;
+       linked_cb->next = ctx->linked_callbacks;
+       ctx->linked_callbacks = linked_cb; // link our callback
+@@ -183,6 +186,7 @@ char *read_page_async(struct slab_callback *callback) {
+    if(ctx->sent_io - ctx->processed_io >= ctx->max_pending_io)
+       die("Sent %lu ios, processed %lu (> %lu waiting), IO buffer is too full!\n", ctx->sent_io, ctx->processed_io, ctx->max_pending_io);
+    ctx->sent_io++;
++   add_time_in_payload(callback, 3);
+ 
+    return NULL;
+ }
+@@ -221,6 +225,7 @@ char *write_page_async(struct slab_callback *callback) {
+    if(ctx->sent_io - ctx->processed_io >= ctx->max_pending_io)
+       die("Sent %lu ios, processed %lu (> %lu waiting), IO buffer is too full!\n", ctx->sent_io, ctx->processed_io, ctx->max_pending_io);
+    ctx->sent_io++;
++   add_time_in_payload(callback, 4);
+ 
+    return NULL;
+ }
+@@ -256,11 +261,11 @@ void worker_ioengine_get_completed_ios(struct io_context *ctx) {
+    if(ctx->ios_sent_to_disk == 0)
+       return;
+ 
+-   start_debug_timer {
++   {
+       ret = io_getevents(ctx->ctx, ctx->ios_sent_to_disk - ret, ctx->ios_sent_to_disk - ret, &ctx->events[ret], NULL);
+       if(ret != ctx->ios_sent_to_disk)
+          die("Problem: only got %d answers out of %lu enqueued IO requests\n", ret, ctx->ios_sent_to_disk);
+-   } stop_debug_timer(10000, "io_getevents took more than 10ms!!");
++   }
+ }
+ 
+ 
+diff --git a/main.c b/main.c
+index 126ddb5..c968423 100644
+--- a/main.c
++++ b/main.c
+@@ -1,19 +1,25 @@
+ #include "headers.h"
+ 
++extern int cache_hit;
++
+ int main(int argc, char **argv) {
+    int nb_disks, nb_workers_per_disk;
+    declare_timer;
+ 
+    /* Definition of the workload, if changed you need to erase the DB before relaunching */
+    struct workload w = {
+-      .api = &YCSB,
+-      .nb_items_in_db = 100000000LU,
+-      .nb_load_injectors = 4,
+-      //.nb_load_injectors = 12, // For scans (see scripts/run-aws.sh and OVERVIEW.md)
++      .api = &API,
++      .nb_items_in_db = ITEMS,
++      .nb_load_injectors = INJECTORS,
+    };
+ 
+-
+-   /* Parsing of the options */
++   /* KVell prints __LINE__ in its timing records. */
++#ifdef WITH_DBBENCH
++#define ARG_LINE 20
++#else
++#define ARG_LINE 19
++#endif
++#line ARG_LINE
+    if(argc < 3)
+       die("Usage: ./main <nb disks> <nb workers per disk>\n\tData is stored in %s\n", PATH);
+    nb_disks = atoi(argv[1]);
+@@ -41,13 +47,18 @@ int main(int argc, char **argv) {
+    } stop_timer("Init found %lu elements", get_database_size());
+ 
+    /* Add missing items if any */
++#ifdef FIG11
++   system("cat /proc/vmstat | grep psw");
++#endif
+    repopulate_db(&w);
++   cache_hit = 0;
++#ifdef FIG11
++   system("cat /proc/vmstat | grep psw");
++#endif
+ 
+    /* Launch benchs */
+    bench_t workload, workloads[] = {
+-      ycsb_a_uniform, ycsb_b_uniform, ycsb_c_uniform,
+-      ycsb_a_zipfian, ycsb_b_zipfian, ycsb_c_zipfian,
+-      //ycsb_e_uniform, ycsb_e_zipfian, // Scans
++      SELECTED_BENCH,
+    };
+    foreach(workload, workloads) {
+       if(workload == ycsb_e_uniform || workload == ycsb_e_zipfian) {
+@@ -56,6 +67,11 @@ int main(int argc, char **argv) {
+          w.nb_requests = 100000000LU;
+       }
+       run_workload(&w, workload);
++      printf("lookup hit: %d\n", cache_hit);
++      cache_hit = 0;
++#ifdef FIG11
++      system("cat /proc/vmstat | grep psw");
++#endif
+    }
+    return 0;
+ }
+diff --git a/options.h b/options.h
+index 395d271..005fcad 100644
+--- a/options.h
++++ b/options.h
+@@ -22,7 +22,7 @@
+ 
+ /* Page cache */
+ //#define PAGE_CACHE_SIZE (PAGE_SIZE * 20480)
+-#define PAGE_CACHE_SIZE (PAGE_SIZE * 7864320) //30GB
++#define PAGE_CACHE_SIZE (PAGE_SIZE * 262144 * CACHE_GIB)
+ //#define PAGE_CACHE_SIZE (PAGE_SIZE * 2621440) //10GB
+ //#define PAGE_CACHE_SIZE (PAGE_SIZE * 786432) //3GB
+ #define MAX_PAGE_CACHE (PAGE_CACHE_SIZE / PAGE_SIZE)
+diff --git a/slabworker.c b/slabworker.c
+index 539546f..0f49595 100644
+--- a/slabworker.c
++++ b/slabworker.c
+@@ -142,10 +142,10 @@ struct slab *get_item_slab(int worker_id, void *item) {
+ }
+ 
+ static void enqueue_slab_callback(struct slab_context *ctx, enum slab_action action, struct slab_callback *callback) {
++   add_time_in_payload(callback, 0);
+    size_t buffer_idx = get_slab_buffer(ctx);
+    callback->action = action;
+    ctx->callbacks[buffer_idx] = callback;
+-   add_time_in_payload(callback, 0);
+    submit_slab_buffer(ctx, buffer_idx);
+    add_time_in_payload(callback, 1);
+ }
+diff --git a/utils.c b/utils.c
+index 6eeb221..5eaf4dc 100644
+--- a/utils.c
++++ b/utils.c
+@@ -55,7 +55,7 @@ void pin_me_on(int core) {
+    pthread_t thread = pthread_self();
+ 
+    CPU_ZERO(&cpuset);
+-   CPU_SET(core, &cpuset);
++   CPU_SET(core*2, &cpuset);
+ 
+    int s = pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+    if (s != 0)
+diff --git a/workload-common.c b/workload-common.c
+index 3cf19ff..e145f7a 100644
+--- a/workload-common.c
++++ b/workload-common.c
+@@ -252,6 +252,15 @@ void run_workload(struct workload *w, bench_t b) {
+    if(!w->api->handles(b))
+       die("The database has not been configured to run this benchmark! (Are you trying to run a production benchmark on a database configured for YCSB?)");
+ 
++#ifdef WITH_DBBENCH
++   if (b == dbbench_all_random || b == dbbench_all_dist ||
++       b == dbbench_prefix_random || b == dbbench_prefix_dist)
++      w->api->init(w, b);
++#define RUN_LINE 259
++#else
++#define RUN_LINE 255
++#endif
++#line RUN_LINE
+    declare_timer;
+    start_timer {
+       pthread_t *threads = malloc(w->nb_load_injectors*sizeof(*threads));
+diff --git a/workload-common.h b/workload-common.h
+index bcc795b..f7177e0 100644
+--- a/workload-common.h
++++ b/workload-common.h
+@@ -22,9 +22,18 @@ typedef enum available_bench {
+    ycsb_e_zipfian,
+    prod1,
+    prod2,
++#ifdef WITH_DBBENCH
++   dbbench_all_random,
++   dbbench_all_dist,
++   dbbench_prefix_random,
++   dbbench_prefix_dist,
++#endif
+ } bench_t;
+ 
+ struct workload_api {
++#ifdef WITH_DBBENCH
++   void (*init)(struct workload *w, bench_t b);
++#endif
+    int (*handles)(bench_t w); // do we handle that workload?
+    void (*launch)(struct workload *w, bench_t b); // launch workload
+    const char* (*name)(bench_t w); // pretty print the benchmark (e.g., "YCSB A - Uniform")
+@@ -32,6 +41,9 @@ struct workload_api {
+    char* (*create_unique_item)(uint64_t uid, uint64_t max_uid); // allocate an item in memory and return it
+ };
+ extern struct workload_api YCSB;
++#ifdef WITH_DBBENCH
++extern struct workload_api DBBENCH;
++#endif
+ extern struct workload_api PRODUCTION;
+ 
+ struct workload {
+diff --git a/workload-dbbench.c b/workload-dbbench.c
+new file mode 100644
+index 0000000..98d8bfb
+--- /dev/null
++++ b/workload-dbbench.c
+@@ -0,0 +1,180 @@
++#include "headers.h"
++#include "workload-common.h"
++#include "db_bench.h"
++#include <math.h>
++
++typedef struct {
++  int64_t keyrange_start;
++  int64_t keyrange_access;
++  int64_t keyrange_keys;
++} KeyrangeUnit;
++
++static void *gen_exp;
++static void *query;
++//static int64_t keyrange_rand_max_ = 0;
++//static int64_t keyrange_size_ = 0;
++//static int64_t keyrange_num_ = 0;
++//static KeyrangeUnit *keyrange_set_ = NULL;
++
++static void init_dbbench(struct workload *w, bench_t b) {
++  switch (b) {
++    case dbbench_prefix_random:
++    case dbbench_prefix_dist:
++      gen_exp = init_exp_prefix(w->nb_items_in_db, 30, 14.18, -2.917, 0.0164,
++                                -0.08082);
++      query = init_query(0.83, 0.14, 0.03);
++      init_rand();
++      return;
++    case dbbench_all_random:
++    case dbbench_all_dist:
++    default:
++      return;
++  }
++}
++
++static char *_create_unique_item_dbbench(uint64_t uid) {
++  size_t item_size = 1024;
++  // size_t item_size = sizeof(struct item_metadata) + 2*sizeof(size_t);
++  return create_unique_item(item_size, uid);
++}
++
++static char *create_unique_item_dbbench(uint64_t uid, uint64_t max_uid) {
++  return _create_unique_item_dbbench(uid);
++}
++
++static void _launch_dbbench(int total, int nb_requests, double dist_a,
++                            double dist_b, int range_num, double range_a,
++                            double range_b, double range_c, double range_d) {
++  declare_periodic_count;
++  unsigned char prefix_model = 0, random_model = 0;
++  int query_type;
++  //void *rand_var;
++  int query_count_get = 0;
++  int query_count_put = 0;
++  int query_count_scan = 0;
++
++  if (range_a != 0.0 || range_b != 0.0 || range_c != 0.0 || range_d != 0.0) {
++    prefix_model = 1;
++  }
++
++  if (dist_a == 0 || dist_b == 0) random_model = 1;
++
++  // create_rand(rand_var);
++  for (size_t i = 0; i < nb_requests; i++) {
++    uint64_t ini_rand, rand_v, key_rand, key_seed;
++    double u;
++
++    // ini_rand = GetRandomKey(rand_var, total);
++    ini_rand = rand_next() % total;
++    rand_v = ini_rand % total;
++    u = (double)(rand_v) / total;
++    if (prefix_model) {
++      key_rand = prefix_get_key(gen_exp, ini_rand, dist_a, dist_b);
++    } else if (random_model) {
++      key_rand = ini_rand;
++    } else {
++      key_seed = (int64_t)ceil(pow((u / dist_a), (1 / dist_b)));
++      key_rand = (int64_t)(rand_next_seed(key_seed)) % total;
++    }
++    // printf("KEY: %ld\n", key_rand);
++
++    query_type = query_get_type(query, rand_v);
++
++
++    if (query_type == 0) {
++      struct slab_callback *cb = bench_cb();
++      cb->item = _create_unique_item_dbbench(key_rand);
++      query_count_get++;
++      kv_read_async(cb);
++    } else if (query_type == 1) {
++      struct slab_callback *cb = bench_cb();
++      cb->item = _create_unique_item_dbbench(key_rand);
++      query_count_put++;
++      kv_update_async(cb);
++    } else if (query_type == 2) {
++      int scan_len_max = 10000;
++      int64_t scan_length =
++        ParetoCdfInversion(u, 0.0, 2.517,
++                           14.236) % scan_len_max;
++      /*for (size_t j = 0; j < scan_length; j++) {
++        struct slab_callback *cb = bench_cb();
++        cb->item = _create_unique_item_dbbench(key_rand+j);
++        kv_read_async(cb);
++      }*/
++       char *item = _create_unique_item_dbbench(key_rand);
++       tree_scan_res_t scan_res = kv_init_scan(item, scan_length);
++       free(item);
++       for(size_t j = 0; j < scan_res.nb_entries; j++) {
++          struct slab_callback *cb = bench_cb();
++          cb->item = _create_unique_item_dbbench(scan_res.hashes[j]);
++          kv_read_async_no_lookup(cb, scan_res.entries[j].slab, scan_res.entries[j].slab_idx);
++       }
++       free(scan_res.hashes);
++       free(scan_res.entries);
++      query_count_scan++;
++    }
++    periodic_count(1000, "DB_BENCH Load Injector (%lu%%)",
++                   i * 100LU / nb_requests);
++  }
++  printf("DB_BENCH: %d updates, %d lookups, %d scans\n", query_count_put, query_count_get, query_count_scan);
++}
++
++/* Generic interface */
++static void launch_dbbench(struct workload *w, bench_t b) {
++  switch (b) {
++    case dbbench_all_random:
++      return _launch_dbbench(w->nb_items_in_db, w->nb_requests_per_thread, 0, 0,
++                             1, 0, 0, 0, 0);
++    case dbbench_all_dist:
++      return _launch_dbbench(w->nb_items_in_db, w->nb_requests_per_thread,
++                             0.002312, 0.3467, 1, 0, 0, 0, 0);
++    case dbbench_prefix_random:
++      return _launch_dbbench(w->nb_items_in_db, w->nb_requests_per_thread, 0, 0,
++                             30, 14.18, -2.917, 0.0164, -0.08082);
++    case dbbench_prefix_dist:
++      return _launch_dbbench(w->nb_items_in_db, w->nb_requests_per_thread,
++                             0.002312, 0.3467, 30, 14.18, -2.917, 0.0164,
++                             -0.08082);
++    default:
++      die("Unsupported workload\n");
++  }
++}
++
++/* Pretty printing */
++static const char *name_dbbench(bench_t w) {
++  switch (w) {
++    case dbbench_all_random:
++      return "DB_BENCH - All Random";
++    case dbbench_all_dist:
++      return "DB_BENCH - All Dist";
++    case dbbench_prefix_random:
++      return "DB_BENCH - Prefix Random";
++    case dbbench_prefix_dist:
++      return "DB_BENCH - Prefix Dist";
++    default:
++      return "??";
++  }
++}
++
++static int handles_dbbench(bench_t w) {
++  switch (w) {
++    case dbbench_all_random:
++    case dbbench_all_dist:
++    case dbbench_prefix_random:
++    case dbbench_prefix_dist:
++      return 1;
++    default:
++      return 0;
++  }
++}
++
++static const char *api_name_dbbench(void) { return "DBBENCH"; }
++
++struct workload_api DBBENCH = {
++    .init = init_dbbench,
++    .handles = handles_dbbench,
++    .launch = launch_dbbench,
++    .api_name = api_name_dbbench,
++    .name = name_dbbench,
++    .create_unique_item = create_unique_item_dbbench,
++};

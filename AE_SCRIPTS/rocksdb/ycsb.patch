@@ -1,0 +1,544 @@
+diff --git a/core/src/main/java/site/ycsb/generator/MixGraphGenerator.java b/core/src/main/java/site/ycsb/generator/MixGraphGenerator.java
+new file mode 100644
+index 0000000..588fefd
+--- /dev/null
++++ b/core/src/main/java/site/ycsb/generator/MixGraphGenerator.java
+@@ -0,0 +1,66 @@
++package site.ycsb.generator;
++
++//import site.ycsb.Utils;
++
++/**
++ * Generator for mixed graph workload distributions.
++ * This class generates keys based on mixed distribution parameters,
++ * including exponential and power-law characteristics.
++ */
++public class MixGraphGenerator extends NumberGenerator {
++  private final long min, max, itemcount;
++  private static final int FLAGS_KEYRANGE_NUM = 30;
++  private static final double FLAGS_KEY_DIST_A = 0.002312;
++  private static final double FLAGS_KEY_DIST_B = 0.3467;
++  private static final double FLAGS_KEYRANGE_DIST_A = 14.18;
++  private static final double FLAGS_KEYRANGE_DIST_B = -2.917;
++  private static final double FLAGS_KEYRANGE_DIST_C = 0.0164;
++  private static final double FLAGS_KEYRANGE_DIST_D = -0.08082;
++
++  private static final double FLAGS_ITER_SIGMA = 14.236;
++  private static final double FLAGS_ITER_THETA = 0.0;
++  private static final double FLAGS_ITER_K = 2.517;
++
++  static {
++    System.loadLibrary("MixGraph");
++  }
++
++  public MixGraphGenerator(long min, long max) {
++    this.min = min;
++    this.max = max;
++    itemcount = this.max - this.min + 1;
++    this.initRand();
++    this.initExpPrefix(itemcount, FLAGS_KEYRANGE_NUM, FLAGS_KEYRANGE_DIST_A, FLAGS_KEYRANGE_DIST_B,
++        FLAGS_KEYRANGE_DIST_C, FLAGS_KEYRANGE_DIST_D);
++  }
++
++  private native void initRand();
++  private native long randNext();
++  private native void initExpPrefix(long totalKeys, int rangeNum, double prefixA,
++      double prefixB, double prefixC, double prefixD);
++  private native long prefixGetKey(long iniRand, double keyDistA, double keyDistB);
++  private native long paretoCdfInversion(double u, double theta, double k, double sigma);
++  private native long powerCdfInversion(double u, double a, double b);
++  private native long getNext(long num, double distA, double distB);
++  private native long curScanLen(long num, double iterTheta, double iterK, double iterSigma);
++
++  @Override
++  public Long nextValue() {
++    long keyRand = this.getNext(itemcount, FLAGS_KEY_DIST_A, FLAGS_KEY_DIST_B);
++    //System.out.println(keyRand);
++    return keyRand;
++  }
++
++  public Long nextLength() {
++    long len = this.curScanLen(itemcount, FLAGS_ITER_THETA, FLAGS_ITER_K, FLAGS_ITER_SIGMA);
++    //System.out.println(len);
++    return len;
++  }
++
++  //public static void main(String[] args) {
++  //}
++  @Override
++  public double mean() {
++    return 0.0;
++  }
++}
+diff --git a/core/src/main/java/site/ycsb/workloads/CoreWorkload.java b/core/src/main/java/site/ycsb/workloads/CoreWorkload.java
+index 082cb0d..a2b39c4 100644
+--- a/core/src/main/java/site/ycsb/workloads/CoreWorkload.java
++++ b/core/src/main/java/site/ycsb/workloads/CoreWorkload.java
+@@ -517,6 +517,8 @@ public class CoreWorkload extends Workload {
+       int expectednewkeys = (int) ((opcount) * insertproportion * 2.0); // 2 is fudge factor
+ 
+       keychooser = new ScrambledZipfianGenerator(insertstart, insertstart + insertcount + expectednewkeys);
++    } else if (requestdistrib.compareTo("mixgraph") == 0) {
++      keychooser = new MixGraphGenerator(insertstart, insertstart + insertcount -1);
+     } else if (requestdistrib.compareTo("latest") == 0) {
+       keychooser = new SkewedLatestGenerator(transactioninsertkeysequence);
+     } else if (requestdistrib.equals("hotspot")) {
+@@ -723,7 +725,11 @@ public class CoreWorkload extends Workload {
+     // choose a random key
+     long keynum = nextKeynum();
+ 
++    // JS Code
++    //System.out.println("Key: " + keynum);
++
+     String keyname = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
++    //System.out.println("KeyS: " + keyname);
+ 
+     HashSet<String> fields = null;
+ 
+@@ -800,7 +806,12 @@ public class CoreWorkload extends Workload {
+     String startkeyname = CoreWorkload.buildKeyName(keynum, zeropadding, orderedinserts);
+ 
+     // choose a random scan length
+-    int len = scanlength.nextValue().intValue();
++    int len;
++    if (keychooser instanceof MixGraphGenerator) {
++      len = ((MixGraphGenerator)keychooser).nextLength().intValue();
++    } else {
++      len = scanlength.nextValue().intValue();
++    }
+ 
+     HashSet<String> fields = null;
+ 
+diff --git a/db_bench.cc b/db_bench.cc
+new file mode 100644
+index 0000000..91638d7
+--- /dev/null
++++ b/db_bench.cc
+@@ -0,0 +1,308 @@
++#include <cstdint>
++#include <jni.h>
++
++#include <random>
++#include <cassert>
++#include <chrono>
++
++extern "C" {
++static double read_random_exp_range_ = 0.0;
++
++struct KeyrangeUnit {
++  int64_t keyrange_start;
++  int64_t keyrange_access;
++  int64_t keyrange_keys;
++};
++// A good 64-bit random number generator based on std::mt19937_64
++class Random64 {
++ private:
++  std::mt19937_64 generator_;
++
++ public:
++  explicit Random64(uint64_t s) : generator_(s) {}
++
++  // Generates the next random number
++  uint64_t Next() { return generator_(); }
++
++  // Returns a uniformly distributed value in the range [0..n-1]
++  // REQUIRES: n > 0
++  uint64_t Uniform(uint64_t n) {
++    return std::uniform_int_distribution<uint64_t>(0, n - 1)(generator_);
++  }
++
++  // Randomly returns true ~"1/n" of the time, and false otherwise.
++  // REQUIRES: n > 0
++  bool OneIn(uint64_t n) { return Uniform(n) == 0; }
++
++  // Skewed: pick "base" uniformly from range [0,max_log] and then
++  // return "base" random bits.  The effect is to pick a number in the
++  // range [0,2^max_log-1] with exponential bias towards smaller numbers.
++  uint64_t Skewed(int max_log) {
++    return Uniform(uint64_t(1) << Uniform(max_log + 1));
++  }
++};
++
++// From our observations, the prefix hotness (key-range hotness) follows
++// the two-term-exponential distribution: f(x) = a*exp(b*x) + c*exp(d*x).
++// However, we cannot directly use the inverse function to decide a
++// key-range from a random distribution. To achieve it, we create a list of
++// KeyrangeUnit, each KeyrangeUnit occupies a range of integers whose size is
++// decided based on the hotness of the key-range. When a random value is
++// generated based on uniform distribution, we map it to the KeyrangeUnit Vec
++// and one KeyrangeUnit is selected. The probability of a  KeyrangeUnit being
++// selected is the same as the hotness of this KeyrangeUnit. After that, the
++// key can be randomly allocated to the key-range of this KeyrangeUnit, or we
++// can based on the power distribution (y=ax^b) to generate the offset of
++// the key in the selected key-range. In this way, we generate the keyID
++// based on the hotness of the prefix and also the key hotness distribution.
++class GenerateTwoTermExpKeys {
++ public:
++  // Avoid uninitialized warning-as-error in some compilers
++  int64_t keyrange_rand_max_ = 0;
++  int64_t keyrange_size_ = 0;
++  int64_t keyrange_num_ = 0;
++  std::vector<KeyrangeUnit> keyrange_set_;
++
++  // Initiate the KeyrangeUnit vector and calculate the size of each
++  // KeyrangeUnit.
++  int InitiateExpDistribution(int64_t total_keys, int range_num,
++                              double prefix_a, double prefix_b, double prefix_c,
++                              double prefix_d) {
++    int64_t amplify = 0;
++    int64_t keyrange_start = 0;
++    if (range_num <= 0) {
++      keyrange_num_ = 1;
++    } else {
++      keyrange_num_ = range_num;
++    }
++    keyrange_size_ = total_keys / keyrange_num_;
++
++    // Calculate the key-range shares size based on the input parameters
++    for (int64_t pfx = keyrange_num_; pfx >= 1; pfx--) {
++      // Step 1. Calculate the probability that this key range will be
++      // accessed in a query. It is based on the two-term expoential
++      // distribution
++      double keyrange_p = prefix_a * std::exp(prefix_b * pfx) +
++                          prefix_c * std::exp(prefix_d * pfx);
++      if (keyrange_p < std::pow(10.0, -16.0)) {
++        keyrange_p = 0.0;
++      }
++      // Step 2. Calculate the amplify
++      // In order to allocate a query to a key-range based on the random
++      // number generated for this query, we need to extend the probability
++      // of each key range from [0,1] to [0, amplify]. Amplify is calculated
++      // by 1/(smallest key-range probability). In this way, we ensure that
++      // all key-ranges are assigned with an Integer that  >=0
++      if (amplify == 0 && keyrange_p > 0) {
++        amplify = static_cast<int64_t>(std::floor(1 / keyrange_p)) + 1;
++      }
++
++      // Step 3. For each key-range, we calculate its position in the
++      // [0, amplify] range, including the start, the size (keyrange_access)
++      KeyrangeUnit p_unit;
++      p_unit.keyrange_start = keyrange_start;
++      if (0.0 >= keyrange_p) {
++        p_unit.keyrange_access = 0;
++      } else {
++        p_unit.keyrange_access =
++            static_cast<int64_t>(std::floor(amplify * keyrange_p));
++      }
++      p_unit.keyrange_keys = keyrange_size_;
++      keyrange_set_.push_back(p_unit);
++      keyrange_start += p_unit.keyrange_access;
++      // std::cout << "start: " << keyrange_start << "\n";
++    }
++    keyrange_rand_max_ = keyrange_start;
++
++    // Step 4. Shuffle the key-ranges randomly
++    // Since the access probability is calculated from small to large,
++    // If we do not re-allocate them, hot key-ranges are always at the end
++    // and cold key-ranges are at the begin of the key space. Therefore, the
++    // key-ranges are shuffled and the rand seed is only decide by the
++    // key-range hotness distribution. With the same distribution parameters
++    // the shuffle results are the same.
++    Random64 rand_loca(keyrange_rand_max_);
++    for (int64_t i = 0; i < range_num; i++) {
++      int64_t pos = rand_loca.Next() % range_num;
++      assert(i >= 0 && i < static_cast<int64_t>(keyrange_set_.size()) &&
++             pos >= 0 && pos < static_cast<int64_t>(keyrange_set_.size()));
++      std::swap(keyrange_set_[i], keyrange_set_[pos]);
++    }
++
++    // Step 5. Recalculate the prefix start postion after shuffling
++    int64_t offset = 0;
++    for (auto &p_unit : keyrange_set_) {
++      p_unit.keyrange_start = offset;
++      offset += p_unit.keyrange_access;
++    }
++
++    return 0;
++  }
++
++  // Generate the Key ID according to the input ini_rand and key distribution
++  int64_t DistGetKeyID(int64_t ini_rand, double key_dist_a, double key_dist_b) {
++    int64_t keyrange_rand = ini_rand % keyrange_rand_max_;
++
++    // Calculate and select one key-range that contains the new key
++    int64_t start = 0, end = static_cast<int64_t>(keyrange_set_.size());
++    while (start + 1 < end) {
++      int64_t mid = start + (end - start) / 2;
++      assert(mid >= 0 && mid < static_cast<int64_t>(keyrange_set_.size()));
++      if (keyrange_rand < keyrange_set_[mid].keyrange_start) {
++        end = mid;
++      } else {
++        start = mid;
++      }
++    }
++    int64_t keyrange_id = start;
++
++    // Select one key in the key-range and compose the keyID
++    int64_t key_offset = 0, key_seed;
++    if (key_dist_a == 0.0 || key_dist_b == 0.0) {
++      key_offset = ini_rand % keyrange_size_;
++    } else {
++      double u =
++          static_cast<double>(ini_rand % keyrange_size_) / keyrange_size_;
++      key_seed = static_cast<int64_t>(
++          ceil(std::pow((u / key_dist_a), (1 / key_dist_b))));
++      Random64 rand_key(key_seed);
++      key_offset = rand_key.Next() % keyrange_size_;
++    }
++    // std::cout << "rand: " << keyrange_rand_max_ << "\n";
++    return keyrange_size_ * keyrange_id + key_offset;
++  }
++};
++
++static Random64 *my_rand;
++static uint64_t prev_rand;
++static GenerateTwoTermExpKeys *gen_exp;
++
++void init_rand(void) {
++  my_rand =
++      new Random64(std::chrono::system_clock::now().time_since_epoch().count());
++}
++
++void *create_rand_seed(uint64_t s) {
++  Random64 *rand = new Random64(s);
++  return rand;
++}
++
++uint64_t rand_next_seed(uint64_t key_seed) {
++  Random64 rand_key(key_seed);
++  return rand_key.Next();
++}
++
++uint64_t rand_next(void) {
++  // return static_cast<Random64 *> (rand)->Next();
++  return my_rand->Next();
++}
++
++void init_exp_prefix(int64_t total_keys, int range_num, double prefix_a,
++                      double prefix_b, double prefix_c, double prefix_d) {
++  gen_exp = new GenerateTwoTermExpKeys();
++  gen_exp->InitiateExpDistribution(total_keys, range_num, prefix_a, prefix_b,
++                                   prefix_c, prefix_d);
++  return;
++}
++
++int64_t prefix_get_key(void *gen_exp, int64_t ini_rand, double key_dist_a,
++                       double key_dist_b) {
++  return static_cast<GenerateTwoTermExpKeys *>(gen_exp)->DistGetKeyID(
++      ini_rand, key_dist_a, key_dist_b);
++}
++
++int64_t GetRandomKey(void *r, int64_t num) {
++  Random64 *rand = static_cast<Random64 *>(r);
++  uint64_t rand_int = rand->Next();
++  int64_t key_rand;
++  if (read_random_exp_range_ == 0) {
++    key_rand = rand_int % num;
++  } else {
++    const uint64_t kBigInt = static_cast<uint64_t>(1U) << 62;
++    long double order = -static_cast<long double>(rand_int % kBigInt) /
++                        static_cast<long double>(kBigInt) *
++                        read_random_exp_range_;
++    long double exp_ran = std::exp(order);
++    uint64_t rand_num =
++        static_cast<int64_t>(exp_ran * static_cast<long double>(num));
++    // Map to a different number to avoid locality.
++    const uint64_t kBigPrime = 0x5bd1e995;
++    // Overflow is like %(2^64). Will have little impact of results.
++    key_rand = static_cast<int64_t>((rand_num * kBigPrime) % num);
++  }
++  return key_rand;
++}
++
++int64_t ParetoCdfInversion(double u, double theta, double k, double sigma) {
++  double ret;
++  if (k == 0.0) {
++    ret = theta - sigma * std::log(u);
++  } else {
++    ret = theta + sigma * (std::pow(u, -1 * k) - 1) / k;
++  }
++  return static_cast<int64_t>(ceil(ret));
++}
++
++int64_t PowerCdfInversion(double u, double a, double b) {
++  double ret;
++  ret = std::pow((u / a), (1 / b));
++  return static_cast<int64_t>(ceil(ret));
++}
++
++// 초기화 함수
++JNIEXPORT void JNICALL Java_site_ycsb_generator_MixGraphGenerator_initRand
++  (JNIEnv *, jobject) {
++    my_rand = new Random64(std::chrono::system_clock::now().time_since_epoch().count());
++}
++
++// 다음 랜덤 값을 가져오는 함수
++JNIEXPORT jlong JNICALL Java_site_ycsb_generator_MixGraphGenerator_randNext
++  (JNIEnv *, jobject) {
++    return static_cast<jlong>(my_rand->Next());
++}
++
++// 두-항 지수 분포에 따라 초기화 함수
++JNIEXPORT void JNICALL Java_site_ycsb_generator_MixGraphGenerator_initExpPrefix
++  (JNIEnv *, jobject, jlong totalKeys, jint rangeNum, jdouble prefixA, jdouble prefixB, jdouble prefixC, jdouble prefixD) {
++    gen_exp = new GenerateTwoTermExpKeys();
++    gen_exp->InitiateExpDistribution(totalKeys, rangeNum, prefixA, prefixB, prefixC, prefixD);
++}
++
++// 두-항 지수 분포에 따라 키를 가져오는 함수
++JNIEXPORT jlong JNICALL Java_site_ycsb_generator_MixGraphGenerator_prefixGetKey
++  (JNIEnv *, jobject, jlong iniRand, jdouble keyDistA, jdouble keyDistB) {
++    return static_cast<jlong>(gen_exp->DistGetKeyID(iniRand, keyDistA, keyDistB));
++}
++
++JNIEXPORT jlong JNICALL Java_site_ycsb_generator_MixGraphGenerator_getNext
++  (JNIEnv *, jobject, jlong itemcount, jdouble keyDistA, jdouble keyDistB) {
++    prev_rand = my_rand->Next();
++    return gen_exp->DistGetKeyID((prev_rand % itemcount), keyDistA, keyDistB);
++}
++
++JNIEXPORT jlong JNICALL Java_site_ycsb_generator_MixGraphGenerator_curScanLen
++  (JNIEnv *, jobject, jlong itemcount, jdouble iterTheta, jdouble iterK, jdouble iterSigma) {
++  int64_t rand_v = prev_rand % itemcount;
++  double u = static_cast<double>(rand_v) / itemcount;
++  return ParetoCdfInversion(u, iterTheta, iterK, iterSigma) % 10000;
++}
++// Pareto 분포 역함수
++JNIEXPORT jlong JNICALL Java_site_ycsb_generator_MixGraphGenerator_paretoCdfInversion
++  (JNIEnv *, jobject, jdouble u, jdouble theta, jdouble k, jdouble sigma) {
++    double ret;
++    if (k == 0.0) {
++        ret = theta - sigma * std::log(u);
++    } else {
++        ret = theta + sigma * (std::pow(u, -1 * k) - 1) / k;
++    }
++    return static_cast<jlong>(std::ceil(ret));
++}
++
++// Power 분포 역함수
++JNIEXPORT jlong JNICALL Java_site_ycsb_generator_MixGraphGenerator_powerCdfInversion
++  (JNIEnv *, jobject, jdouble u, jdouble a, jdouble b) {
++    double ret = std::pow((u / a), (1 / b));
++    return static_cast<jlong>(std::ceil(ret));
++}
++
++}
+diff --git a/pom.xml b/pom.xml
+index de2d5ee..3ab7bd7 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -140,7 +140,7 @@ LICENSE file.
+     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+     <redis.version>2.9.0</redis.version>
+     <riak.version>2.0.5</riak.version>
+-    <rocksdb.version>6.2.2</rocksdb.version>
++    <rocksdb.version>9.6.1</rocksdb.version>
+     <s3.version>1.10.20</s3.version>
+     <seaweed.client.version>1.4.1</seaweed.client.version>
+     <scylla.cql.version>3.10.2-scylla-1</scylla.cql.version>
+diff --git a/rocksdb/src/main/java/site/ycsb/db/rocksdb/RocksDBClient.java b/rocksdb/src/main/java/site/ycsb/db/rocksdb/RocksDBClient.java
+index 51d9067..9d26a7a 100644
+--- a/rocksdb/src/main/java/site/ycsb/db/rocksdb/RocksDBClient.java
++++ b/rocksdb/src/main/java/site/ycsb/db/rocksdb/RocksDBClient.java
+@@ -102,15 +102,20 @@ public class RocksDBClient extends DB {
+     final List<ColumnFamilyHandle> cfHandles = new ArrayList<>();
+ 
+     RocksDB.loadLibrary();
+-    OptionsUtil.loadOptionsFromFile(optionsFile.toAbsolutePath().toString(), Env.getDefault(), options, cfDescriptors);
++    final ConfigOptions configOptions = new ConfigOptions();
++    OptionsUtil.loadOptionsFromFile(configOptions, optionsFile.toAbsolutePath().toString(), options, cfDescriptors);
+     dbOptions = options;
+ 
+     final RocksDB db = RocksDB.open(options, rocksDbDir.toAbsolutePath().toString(), cfDescriptors, cfHandles);
++    Cache cache = new LRUCache(Long.parseLong(System.getenv("CAPACITY")), 4, false, 0);
++    final BlockBasedTableConfig tableOptions = new BlockBasedTableConfig()
++        .setBlockCache(cache);
+ 
+     for(int i = 0; i < cfDescriptors.size(); i++) {
+       String cfName = new String(cfDescriptors.get(i).getName());
+       final ColumnFamilyHandle cfHandle = cfHandles.get(i);
+       final ColumnFamilyOptions cfOptions = cfDescriptors.get(i).getOptions();
++      cfOptions.setTableFormatConfig(tableOptions);
+ 
+       COLUMN_FAMILIES.put(cfName, new ColumnFamily(cfHandle, cfOptions));
+     }
+@@ -130,13 +135,19 @@ public class RocksDBClient extends DB {
+       Files.createDirectories(rocksDbDir);
+     }
+ 
++    RocksDB.loadLibrary();
+     final List<String> cfNames = loadColumnFamilyNames();
+     final List<ColumnFamilyOptions> cfOptionss = new ArrayList<>();
+     final List<ColumnFamilyDescriptor> cfDescriptors = new ArrayList<>();
++    Cache cache = new LRUCache(Long.parseLong(System.getenv("CAPACITY")), 4, false, 0);
++    final BlockBasedTableConfig tableOptions = new BlockBasedTableConfig()
++        .setBlockCache(cache);
++
+ 
+     for(final String cfName : cfNames) {
+       final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()
+-          .optimizeLevelStyleCompaction();
++          .optimizeLevelStyleCompaction()
++          .setTableFormatConfig(tableOptions);
+       final ColumnFamilyDescriptor cfDescriptor = new ColumnFamilyDescriptor(
+           cfName.getBytes(UTF_8),
+           cfOptions
+@@ -146,6 +157,10 @@ public class RocksDBClient extends DB {
+     }
+ 
+     final int rocksThreads = Runtime.getRuntime().availableProcessors() * 2;
++    boolean directIO = System.getenv("ROCKSDB_DIRECT") != null;
++
++    //setUseDirectIoForFlushAndCompaction(true)
++    //setUseDirectReads(true)
+ 
+     if(cfDescriptors.isEmpty()) {
+       final Options options = new Options()
+@@ -154,7 +169,9 @@ public class RocksDBClient extends DB {
+           .setCreateMissingColumnFamilies(true)
+           .setIncreaseParallelism(rocksThreads)
+           .setMaxBackgroundCompactions(rocksThreads)
+-          .setInfoLogLevel(InfoLogLevel.INFO_LEVEL);
++          .setInfoLogLevel(InfoLogLevel.INFO_LEVEL)
++          .setUseDirectIoForFlushAndCompaction(directIO)
++          .setUseDirectReads(directIO);
+       dbOptions = options;
+       return RocksDB.open(options, rocksDbDir.toAbsolutePath().toString());
+     } else {
+@@ -163,7 +180,9 @@ public class RocksDBClient extends DB {
+           .setCreateMissingColumnFamilies(true)
+           .setIncreaseParallelism(rocksThreads)
+           .setMaxBackgroundCompactions(rocksThreads)
+-          .setInfoLogLevel(InfoLogLevel.INFO_LEVEL);
++          .setInfoLogLevel(InfoLogLevel.INFO_LEVEL)
++          .setUseDirectIoForFlushAndCompaction(directIO)
++          .setUseDirectReads(directIO);
+       dbOptions = options;
+ 
+       final List<ColumnFamilyHandle> cfHandles = new ArrayList<>();
+@@ -177,6 +196,25 @@ public class RocksDBClient extends DB {
+ 
+   @Override
+   public void cleanup() throws DBException {
++    //String out;
++
++    //try {
++    //  for (final ColumnFamily cf : COLUMN_FAMILIES.values()) {
++    //    ColumnFamilyHandle cfh = cf.getHandle();
++    //    out = rocksDb.getProperty(cfh, "rocksdb.stats");
++    //    System.out.println(out);
++    //    out = rocksDb.getProperty(cfh, "rocksdb.estimate-table-readers-mem");
++    //    System.out.println("INDEX and FILTER:" + out);
++    //    out = rocksDb.getProperty(cfh, "rocksdb.cur-size-all-mem-tables");
++    //    System.out.println("Memtable:" + out);
++    //    out = rocksDb.getProperty(cfh, "rocksdb.block-cache-pinned-usage");
++    //    System.out.println("PinnedBlock:" + out);
++    //  }
++    //} catch (final RocksDBException e) {
++    //  LOGGER.error(e.getMessage(), e);
++    //  return;
++    //}
++
+     super.cleanup();
+ 
+     synchronized (RocksDBClient.class) {

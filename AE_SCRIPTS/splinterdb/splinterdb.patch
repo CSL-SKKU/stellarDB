@@ -1,0 +1,99 @@
+diff --git a/tests/functional/ycsb_test.c b/tests/functional/ycsb_test.c
+index 01f87f0..fa71d87 100644
+--- a/tests/functional/ycsb_test.c
++++ b/tests/functional/ycsb_test.c
+@@ -14,8 +14,8 @@
+ #include <sys/resource.h>
+ #include <sys/mman.h>
+ 
+-#define YCSB_KEY_SIZE  24
+-#define YCSB_DATA_SIZE 102
++#define YCSB_KEY_SIZE  8
++#define YCSB_DATA_SIZE 1016
+ 
+ #define LATENCY_MANTISSA_BITS  (10ULL)
+ #define LATENCY_EXPONENT_LIMIT (64ULL - LATENCY_MANTISSA_BITS)
+@@ -202,6 +202,7 @@ void
+ write_latency_table(char *filename, latency_table table)
+ {
+    FILE *stream = fopen(filename, "w");
++   printf("Writing to file: %s\n", filename);
+    platform_assert(stream != NULL);
+    print_latency_table(table, stream);
+    fclose(stream);
+@@ -244,7 +245,7 @@ write_latency_cdf(char *filename, latency_table table)
+ typedef struct ycsb_op {
+    char   cmd;
+    char   key[YCSB_KEY_SIZE];
+-   char   value[YCSB_DATA_SIZE];
++   //char   value[YCSB_DATA_SIZE];
+    uint64 range_len;
+    uint64 start_time;
+    uint64 end_time;
+@@ -322,6 +323,17 @@ ycsb_thread(void *arg)
+    merge_accumulator value;
+    merge_accumulator_init(&value, spl->heap_id);
+ 
++   static char common_value[YCSB_DATA_SIZE];
++   static volatile bool common_value_initialized = false;
++   if (!common_value_initialized) {
++	   // 여러 스레드가 동시에 진입해도 단 한 번 초기화되도록 원자적 비교교환 사용
++	   if (__sync_bool_compare_and_swap(&common_value_initialized, false, true)) {
++		   random_state rs_common;
++		   random_init(&rs_common, 12345, 0); // 고정된 시드 사용 (필요에 따라 변경)
++		   random_bytes(&rs_common, common_value, YCSB_DATA_SIZE);
++	   }
++   }
++
+    uint64_t start_time = platform_get_timestamp();
+    __sync_val_compare_and_swap(
+       &params->times.earliest_thread_start_time, 0, start_time);
+@@ -358,7 +370,7 @@ ycsb_thread(void *arg)
+             {
+                message val =
+                   message_create(MESSAGE_TYPE_INSERT,
+-                                 slice_create(YCSB_DATA_SIZE, ops->value));
++                                 slice_create(YCSB_DATA_SIZE, common_value));
+                rc = trunk_insert(spl, key_create(YCSB_KEY_SIZE, ops->key), val);
+                platform_assert_status_ok(rc);
+                break;
+@@ -579,8 +591,8 @@ parse_ycsb_log_file(void *arg)
+    for (i = 0; i < num_lines; i++) {
+       int ret = getline(&buffer, &bufsize, fp);
+       platform_assert(ret > 0);
+-      data_handle *dh = (data_handle *)&result[i].value;
+-      dh->ref_count   = 1;
++      //data_handle *dh = (data_handle *)&result[i].value;
++      //dh->ref_count   = 1;
+       ret = sscanf(buffer, "%c %64s", &result[i].cmd, result[i].key);
+ 
+       platform_assert(ret == 2);
+@@ -590,16 +602,17 @@ parse_ycsb_log_file(void *arg)
+          platform_assert(ret == 2);
+       } else if (result[i].cmd == 'u') {
+          platform_assert(ret == 2);
+-         random_bytes(&rs, (char *)dh->data, YCSB_DATA_SIZE - 2);
++         //random_bytes(&rs, (char *)dh->data, YCSB_DATA_SIZE - 2);
+       } else if (result[i].cmd == 'i') {
+          platform_assert(ret == 2);
+-         random_bytes(&rs, (char *)dh->data, YCSB_DATA_SIZE - 2);
++         //random_bytes(&rs, (char *)dh->data, YCSB_DATA_SIZE - 2);
+       } else if (result[i].cmd == 's') {
+          ret = sscanf(buffer,
+                       "%c %64s %lu\n",
+                       &result[i].cmd,
+                       result[i].key,
+                       &result[i].range_len);
++	 //printf("cur: %lu, max: %lu\n", result[i].range_len, *req->max_range_len);
+          if (result[i].range_len > *req->max_range_len) {
+             *req->max_range_len = result[i].range_len;
+          }
+@@ -1232,7 +1245,7 @@ ycsb_test(int argc, char *argv[])
+    platform_default_log("overhead %lu MiB buffer %lu MiB\n",
+                         B_TO_MiB(overhead_bytes),
+                         B_TO_MiB(buffer_bytes));
+-   cache_cfg.capacity      = memory_bytes - buffer_bytes;
++   cache_cfg.capacity      = memory_bytes;
+    cache_cfg.page_capacity = cache_cfg.capacity / cache_cfg.io_cfg->page_size;
+ 
+    uint64 al_size = allocator_cfg.extent_capacity * sizeof(uint8);
