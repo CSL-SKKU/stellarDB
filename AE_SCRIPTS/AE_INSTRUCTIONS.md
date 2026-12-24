@@ -81,6 +81,11 @@ For Figures 5, 7–10, `--db all` and `--db rocksdb` accept the workload groups
 with the chosen engine to see available selectors. Each configuration runs
 once by default. Use `--repeat N` to run it N times.
 
+> **Note**: After the author response period, RocksDB's client thread counts were re-configured to
+> achieve higher throughput for each workload and key distribution, to provide fairer comparison
+> with KVell and StellarDB. To run RocksDB in 60 threads for all workloads (like in the original
+> paper), add `--legacy` option.
+
 ### Figure commands
 
 | Run from `AE_SCRIPTS/` | Outputs |

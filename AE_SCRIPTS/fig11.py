@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import argparse
+
 from common_tools import runner as common
 
 REPEAT = 1
@@ -11,6 +13,7 @@ ALL_KEYS_MILLIONS = [20, 40, 60, 80, 100]
 
 def build_parser():
     parser = common.argument_parser('fig11', 'Fig11: 8 GiB cache, 10 GiB memory limit')
+    parser.add_argument('--legacy', action='store_true', default=None, help=argparse.SUPPRESS)
     common.select(parser, '--workloads', ALL_WORKLOADS)
     parser._option_string_actions['--workloads'].help = 'Select workloads (default: A-zipf C-zipf).'
     common.select(parser, '--keys-millions', ALL_KEYS_MILLIONS, int)

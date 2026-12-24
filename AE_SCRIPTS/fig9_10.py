@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import argparse
+
 from common_tools import runner as common
 
 REPEAT = 1
@@ -9,6 +11,7 @@ ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'mixgraph']
 
 def build_parser():
     parser = common.argument_parser('fig9_10', 'Fig9/10: 4 GiB cache, 8 GiB memory limit', workloads=ALL_WORKLOADS)
+    parser.add_argument('--legacy', action='store_true', default=None, help=argparse.SUPPRESS)
     return parser
 
 

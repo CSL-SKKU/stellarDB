@@ -1,5 +1,6 @@
 from collections import Counter
 import statistics
+import subprocess
 import time
 import math
 from pathlib import Path
@@ -11,6 +12,12 @@ from common_tools import storage
 from common_tools.backends import Backend
 from . import ycsb
 
+
+WORKLOAD_THREADS = {
+    'C-zipf': 240, 'A-zipf': 240, 'B-zipf': 240, 'E-zipf': 60,
+    'C-unif': 480, 'A-unif': 480, 'B-unif': 120, 'E-unif': 60,
+    'mixgraph': 120,
+}
 
 WORKLOAD_GROUPS = {
     'YCSB': [letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'CABE'],
@@ -70,6 +77,7 @@ class Adapter(Backend):
     reset_script = Path(__file__).with_name('reset.sh')
     plan_order = 'paper workload order; DB shared within each cache/repetition.'
     deps = default_repo / 'deps'
+    hold_source = default_repo / 'HoldOpen.java'
     mixgraph_library = deps / 'libMixGraph.so'
     option_names = ('rocksdb_archive', 'java')
 
@@ -80,10 +88,30 @@ class Adapter(Backend):
         a.java = a.java or 'java'
         self.jars = ycsb.jar_directory(a.rocksdb_archive)
 
+    @property
+    def independent_workloads(self):
+        return self.args.figure in ('fig5_7_8', 'fig9_10') and not self.args.legacy
+
+    @property
+    def use_hold_open(self):
+        return self.args.figure == 'fig11' and not self.args.legacy
+
+    def configuration(self):
+        options = super().configuration()
+        if self.args.figure in ('fig5_7_8', 'fig9_10', 'fig11'):
+            options['legacy'] = bool(self.args.legacy)
+        return options
+
     def compile_point(self, point):
         p = super().compile_point(point)
         if 'record_bytes' in p['benchmark']:
             raise ValueError('RocksDB/YCSB uses ten 100-byte fields plus serialization; Fig12 has no verified mapping to raw record bytes.')
+        if self.independent_workloads:
+            threads = WORKLOAD_THREADS[p['benchmark']['workload']]
+            p['settings'] = dict(p['settings'], client_threads=threads)
+        if self.use_hold_open:
+            p['settings'] = dict(p['settings'], client_threads=240, poll_seconds=5,
+                                 idle_seconds=30, timeout_seconds=1800)
         return p
 
     def prepare_plan(self, figure, points, repetitions):
@@ -107,6 +135,8 @@ class Adapter(Backend):
             sequences = [['C-zipf', 'A-zipf', 'B-zipf', 'E-zipf', 'mixgraph']]
         else:
             sequences = [[letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'CABE'], ['mixgraph']]
+        if self.independent_workloads:
+            self.plan_order = 'Fresh DB and load per workload, cache size and repetition.'
         caches = list(dict.fromkeys(p['benchmark']['cache_gib'] for p in points))
         plan = []
         for sequence in sequences:
@@ -121,8 +151,9 @@ class Adapter(Backend):
                         _, single = prepare_plan([selected[workload]], repeat)
                         p = single[-1]
                         p.update(paper_sequence=sequence, paper_position=position,
-                                 paper_new_database=previous == -1,
-                                 paper_predecessors=sequence[previous + 1:position], paper_figure=figure)
+                                 paper_new_database=self.independent_workloads or previous == -1,
+                                 paper_predecessors=[] if self.independent_workloads else sequence[previous + 1:position],
+                                 paper_figure=figure)
                         plan.append(p)
                         previous = position
         return names, plan
@@ -135,22 +166,29 @@ class Adapter(Backend):
         return point
 
     def cache_bytes(self, point):
-        label = point['benchmark']['cache_gib']
-        return {32: 30, 64: 60}.get(label, label) * 2**30
+        return point['benchmark']['cache_gib'] * 2**30
 
     def source_paths(self):
         return super().source_paths() + [Path(ycsb.__file__)]
 
     def input_paths(self, plan):
-        return [self.args.rocksdb_archive, self.mixgraph_library]
+        paths = [self.args.rocksdb_archive, self.mixgraph_library]
+        if self.use_hold_open:
+            paths.append(self.hold_source)
+        return paths
 
     def validate(self, plan):
         super().validate(plan)
         if not shutil.which(self.args.java):
             raise ValueError('Java executable missing: ' + self.args.java)
+        if self.use_hold_open and not shutil.which('javac'):
+            raise ValueError('Java compiler missing: javac')
 
     def prepare_session(self, session):
         ycsb.prepare_jars(self.args.rocksdb_archive, self.jars)
+        if self.use_hold_open:
+            subprocess.run(['javac', '-proc:none', '-cp', str(self.jars / '*'),
+                            '-d', str(session), str(self.hold_source)], check=True)
 
     def reset_command(self, point):
         return ['bash', str(self.reset_script)] + (['--nodiscard'] if point.get('paper_figure') == 'fig11' else [])
@@ -168,32 +206,42 @@ class Adapter(Backend):
         write_json(out / 'reset-command.json', argv)
         return run_logged(argv, out / 'reset.log', self.args.repo)
 
-    def native_command(self, histogram=True):
+    def native_command(self, histogram=True, threads=60):
         base = self.numa() + [self.args.java, '-Djava.library.path=' + str(self.mixgraph_library.parent),
                        '-cp', str(self.jars / '*'),
                        'site.ycsb.Client', '-db', 'site.ycsb.db.rocksdb.RocksDBClient', '-s',
                        '-p', 'rocksdb.dir=' + str(self.args.db_root),
-                       '-p', 'threadcount=60']
+                       '-p', f'threadcount={threads}']
         if histogram:
             base += ['-p', 'measurement.histogram.verbose=true']
         return base
 
     def fig11_steps(self, point, out, session):
-        stages = [('load', '-load'), ('run', '-t')]
-        return [dict(phase=phase, workload=point['benchmark']['workload'],
-                     argv=self.native_command(histogram=False) +
-                          ['-P', str(out / (phase + '.properties')), flag],
-                     env=dict(CAPACITY=str(self.cache_bytes(point))), unset_env=['ROCKSDB_DIRECT'],
-                     pause_seconds=5 if phase == 'load' else 0,
-                     cache_policy='drop_caches=3; wait 5s before load only; no added sync',
-                     collect_swap=phase == 'run')
-                for phase, flag in stages]
+        settings = point['settings']
+        stages = [('load', '-load', 60), ('run', '-t', settings.get('client_threads', 60))]
+        steps = [dict(phase=phase, workload=point['benchmark']['workload'],
+                      argv=self.native_command(histogram=False, threads=threads) +
+                           ['-P', str(out / (phase + '.properties')), flag],
+                      env=dict(CAPACITY=str(self.cache_bytes(point))), unset_env=['ROCKSDB_DIRECT'],
+                      pause_seconds=5 if phase == 'load' else 0,
+                      cache_policy='drop_caches=3; wait 5s before load only; no added sync',
+                      collect_swap=phase == 'run')
+                 for phase, flag, threads in stages]
+        if self.use_hold_open:
+            hold = dict(steps[0], phase='hold_open', pause_seconds=0,
+                        cache_policy='keep page cache until run',
+                        argv=self.numa() + [self.args.java, '-cp', f'{session}:{self.jars}/*',
+                                            'HoldOpen', str(self.args.db_root),
+                                            str(settings['poll_seconds']), str(settings['idle_seconds']),
+                                            str(settings['timeout_seconds'])])
+            steps.insert(1, hold)
+        return steps
 
     def steps(self, point, out, session):
         if point.get('paper_figure') == 'fig11':
             return self.fig11_steps(point, out, session)
         b = point['benchmark']
-        base = self.native_command()
+        threads = point['settings'].get('client_threads', 60)
         env = {'CAPACITY': str(self.cache_bytes(point))}
         stages = []
         if point.get('paper_new_database', True):
@@ -202,7 +250,8 @@ class Adapter(Backend):
                    for i, name in enumerate(point.get('paper_predecessors', []))]
         stages.append(('run', b['workload'], '-t'))
         return [dict(phase=phase, workload=name,
-                     argv=base + ['-P', str(out / (phase + '.properties')), flag], env=env,
+                     argv=self.native_command(threads=threads if phase == 'run' else 60) +
+                          ['-P', str(out / (phase + '.properties')), flag], env=env,
                      cache_policy='drop_caches=3 then sleep 5; no added sync',
                      unset_env=['ROCKSDB_DIRECT'])
                 for phase, name, flag in stages]
@@ -211,12 +260,21 @@ class Adapter(Backend):
         b = point['benchmark']
         steps = self.steps(point, out, session)
         for step in steps:
+            if step['phase'] == 'hold_open':
+                continue
             name = step['workload']
-            requests = 5000000 if name == 'mixgraph' else 2000000 if name.startswith('E-') else 100000000
+            if step['phase'] == 'run':
+                requests = b['requests']
+            elif self.independent_workloads:
+                requests = b['keys']
+            else:
+                requests = 5000000 if name == 'mixgraph' else 2000000 if name.startswith('E-') else 100000000
             (out / (step['phase'] + '.properties')).write_text(ycsb.properties(
                 dict(workload=name, items=b['keys'], requests=requests)))
 
     def before_step(self, point, step):
+        if step.get('phase') == 'hold_open':
+            return
         Path('/proc/sys/vm/drop_caches').write_text('3\n')
         if step.get('pause_seconds', 5):
             time.sleep(step.get('pause_seconds', 5))

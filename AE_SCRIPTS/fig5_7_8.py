@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import argparse
+
 from common_tools import runner as common
 
 REPEAT = 1
@@ -12,6 +14,7 @@ ALL_CACHE_GIB = [2, 4, 8, 16, 32, 64]
 def build_parser():
     parser = common.argument_parser('fig5_7_8', 'Fig5/7/8 throughput and latency by workload and cache size',
                                    workloads=ALL_WORKLOADS)
+    parser.add_argument('--legacy', action='store_true', default=None, help=argparse.SUPPRESS)
     common.select(parser, '--cache-gib', ALL_CACHE_GIB, int)
     return parser
 

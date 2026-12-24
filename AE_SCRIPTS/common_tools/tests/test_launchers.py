@@ -121,8 +121,8 @@ class Commands(unittest.TestCase):
                 _, backend, points = self.plan('kvell', figure)
                 backend.validate(points)
 
-    def test_rocksdb_environment_and_dataset_size(self):
-        _, backend, points = self.plan('rocksdb','fig11', ['--workloads','A-zipf','--keys-millions','20'])
+    def test_rocksdb_legacy_environment_and_dataset_size(self):
+        _, backend, points = self.plan('rocksdb','fig11', ['--legacy','--workloads','A-zipf','--keys-millions','20'])
         _, points = backend.prepare_plan('fig11', points, 1)
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
@@ -149,7 +149,7 @@ class Commands(unittest.TestCase):
             self.assertEqual(points[0]['benchmark']['requests'], expected)
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
-            _, backend, points = self.plan('rocksdb', 'fig9_10', ['--workloads', 'MixGraph'])
+            _, backend, points = self.plan('rocksdb', 'fig9_10', ['--legacy', '--workloads', 'MixGraph'])
             _, plan = backend.prepare_plan('fig9_10', points, 1)
             backend.prepare_run(plan[0], out, out)
             for step in backend.steps(plan[0], out, out):
@@ -192,8 +192,33 @@ class Commands(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'splinterdb'):
                         figure.main(['--resume', tmp, '--dry-run'])
 
+    def test_rocksdb_workload_settings(self):
+        threads = {'C-zipf': 240, 'A-zipf': 240, 'B-zipf': 240, 'E-zipf': 60,
+                   'C-unif': 480, 'A-unif': 480, 'B-unif': 120, 'E-unif': 60, 'mixgraph': 120}
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            for figure, total, resets in [('fig5_7_8', 54, 12), ('fig9_10', 5, 1)]:
+                for legacy in (False, True):
+                    _, backend, points = self.plan('rocksdb', figure, options=['--legacy'] if legacy else [])
+                    _, plan = backend.prepare_plan(figure, points, 1)
+                    self.assertEqual(len(plan), total)
+                    self.assertEqual(sum(p['paper_new_database'] for p in plan), resets if legacy else total)
+                    for point in plan:
+                        name = point['benchmark']['workload']
+                        count = 2_000_000 if name.startswith('E-') else 100_000_000
+                        if name == 'mixgraph':
+                            count = 5_000_000
+                        self.assertEqual(point['benchmark']['requests'], count)
+                        backend.prepare_run(point, out, out)
+                        self.assertIn(f'operationcount={count}', (out/'run.properties').read_text().splitlines())
+                        steps = backend.steps(point, out, out)
+                        if not legacy:
+                            self.assertEqual([s['phase'] for s in steps], ['load', 'run'])
+                            self.assertIn('threadcount=60', steps[0]['argv'])
+                        self.assertIn(f'threadcount={60 if legacy else threads[name]}', steps[-1]['argv'])
+
     def test_paper_rocksdb_sequences_cache_labels_and_resume(self):
-        _, backend, points = self.plan('rocksdb', options=['--workloads','YCSB',
+        _, backend, points = self.plan('rocksdb', options=['--legacy','--workloads','YCSB',
                                                           '--cache-gib','32','64'])
         names, plan = backend.prepare_plan('fig5_7_8', points, None)
         self.assertEqual(len(plan), 16)
@@ -207,8 +232,8 @@ class Commands(unittest.TestCase):
             for p in batch:
                 for step in backend.steps(p,Path('/tmp/out'),Path('/tmp/session')):
                     self.assertEqual(step['env']['CAPACITY'], capacity)
-        self.assertEqual(backend.cache_bytes(plan[0]),30*2**30)
-        self.assertEqual(backend.cache_bytes(plan[8]),60*2**30)
+        self.assertEqual(backend.cache_bytes(plan[0]),32*2**30)
+        self.assertEqual(backend.cache_bytes(plan[8]),64*2**30)
         tail=backend.steps(plan[1],Path('/tmp/out'),Path('/tmp/session'))
         self.assertEqual([s['phase'] for s in tail],['run'])
         restarted=backend.execution_point(plan[2],restarting=True)
@@ -221,7 +246,7 @@ class Commands(unittest.TestCase):
             self.assertIn('measurement.histogram.verbose=true',step['argv'])
         at64=backend.steps(plan[8],Path('/tmp/out'),Path('/tmp/session'))[0]['argv']
         self.assertEqual(at64[:5], ['numactl', '-N', '0', '-m', '0'])
-        _, backend, points = self.plan('rocksdb','fig9_10',['--workloads','MixGraph'])
+        _, backend, points = self.plan('rocksdb','fig9_10',['--legacy','--workloads','MixGraph'])
         _, plan = backend.prepare_plan('fig9_10',points,None)
         self.assertEqual(len(plan), 1)
         self.assertEqual(plan[0]['paper_predecessors'],['C-zipf','A-zipf','B-zipf','E-zipf'])
@@ -238,7 +263,7 @@ class Commands(unittest.TestCase):
                 fig5_7_8.main(['--db', 'rocksdb', '--dry-run', '--workloads', 'YCSB',
                                '--cache-gib', '2', '--repeat', '2'])
             self.assertIn('16 measurements remaining', preview.getvalue())
-            self.assertEqual(preview.getvalue().count("'cache_gib': 2}"), 16)
+            self.assertEqual(preview.getvalue().count("'cache_gib': 2,"), 16)
 
     def test_rocksdb_workload_groups_and_database_specific_choices(self):
         for name, ycsb_count in [('fig5_7_8',8), ('fig9_10',4)]:
@@ -305,6 +330,9 @@ class Commands(unittest.TestCase):
             backend.finish_session()
             group.rmdir.assert_called_once()
         with patch.object(Path,'write_text') as write, patch('rocksdb.adapter.time.sleep') as sleep, patch('os.sync') as sync:
+            backend.before_step(points[0], {'phase': 'hold_open'})
+            write.assert_not_called()
+            sleep.assert_not_called()
             backend.before_step(points[0],{})
             write.assert_called_once_with('3\n')
             sleep.assert_called_once_with(5)
@@ -495,7 +523,7 @@ class Campaigns(unittest.TestCase):
                 log.write_text('[OVERALL], Throughput(ops/sec), 1000000\n[OVERALL], RunTime(ms), 100000\n'
                                f'[READ], Operations, {requests}\n[READ], AverageLatency(us), 100\n'
                                f'[READ], 99thPercentileLatency(us), 100\n[READ], 100, {requests}\n')
-            argv=['--db','rocksdb','--repo',str(root),'--workloads','YCSB',
+            argv=['--db','rocksdb','--legacy','--repo',str(root),'--workloads','YCSB',
                   '--cache-gib','8','--repeat','1','--output-dir',str(output),*extra]
             with self.isolated(process):
                 with self.assertRaisesRegex(RuntimeError,'partial A write'):
@@ -525,6 +553,10 @@ class Campaigns(unittest.TestCase):
                 if log.name=='reset.log':
                     self.assertEqual(argv[-1],'--nodiscard')
                     log.write_text('simulated reset\n');return
+                if log.name == 'hold_open.log':
+                    self.assertEqual(argv[-5:], ['HoldOpen', '/scratch0/rocksdb', '5', '30', '1800'])
+                    return
+                self.assertIn('threadcount=60' if log.name == 'load.log' else 'threadcount=240', argv)
                 properties=dict(line.split('=',1) for line in log.with_suffix('.properties').read_text().splitlines())
                 records.append(int(properties['recordcount']))
                 self.assertEqual(properties['operationcount'],'100000000')
@@ -537,7 +569,7 @@ class Campaigns(unittest.TestCase):
                     patch('common_tools.runner.swap_counts',side_effect=[(100,200),(107,211)]*8) as swaps:
                 fig11.main(argv)
                 self.assertEqual(swaps.call_count,16)
-            self.assertEqual(phases,['reset.log','load.log','run.log']*8)
+            self.assertEqual(phases,['reset.log','load.log','hold_open.log','run.log']*8)
             self.assertEqual(records,([20000000]*4+[40000000]*4)*2)
             with (output/'summary.csv').open() as stream: rows=list(csv.DictReader(stream))
             self.assertEqual([(r['repeat'],r['keys_millions'],r['workload']) for r in rows],
@@ -679,7 +711,7 @@ class Campaigns(unittest.TestCase):
                         self.assertNotIn('ROCKSDB_DIRECT',env)
                         log.write_text('[OVERALL], Throughput(ops/sec), 1000000\n[OVERALL], RunTime(ms), 5000\n[READ], Operations, 5000000\n[READ], AverageLatency(us), 100\n[READ], 99thPercentileLatency(us), 900\n[READ], 100, 4950000\n[READ], 900, 50000\n')
                 workload = 'MixGraph' if db=='rocksdb' else 'C-zipf'
-                point_name = ('mixgraph' if db=='rocksdb' else workload)+'_cache-8GiB'
+                point_name = 'mixgraph_cache-8GiB_client_threads-120' if db=='rocksdb' else workload+'_cache-8GiB'
                 argv=['--db',db,'--repo',str(root),'--workloads',workload,'--cache-gib','8','--repeat','2','--output-dir',str(output),*extra]
                 with self.isolated(process):
                     with self.assertRaisesRegex(RuntimeError,'simulated interruption'):
