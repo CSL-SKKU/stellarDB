@@ -6,7 +6,7 @@ from common_tools import runner as common
 REPEAT = 1
 WORKLOADS = None  # e.g. ['C-zipf']
 
-ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'mixgraph']
+ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'MixGraph']
 
 
 def build_parser():

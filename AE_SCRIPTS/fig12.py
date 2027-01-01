@@ -5,7 +5,7 @@ REPEAT = 1
 WORKLOADS = None  # e.g. ['C-zipf']
 RECORD_BYTES = None  # e.g. [1024]
 
-ALL_WORKLOADS = ['A-zipf', 'C-zipf', 'E-zipf', 'A-unif', 'C-unif', 'E-unif', 'mixgraph']
+ALL_WORKLOADS = ['A-zipf', 'C-zipf', 'E-zipf', 'A-unif', 'C-unif', 'E-unif', 'MixGraph']
 ALL_RECORD_BYTES = [64, 128, 256, 512, 1024, 2048]
 
 

@@ -29,7 +29,7 @@ def plan(args):
             size = 64 if panel == 'a' else value
             points.append(common.point(dict(panel=panel, io_workers=workers,
                 distributors=distributors, segment_mib=size),
-                dict(workload='mixgraph', keys=100000000, cache_gib=8, segment_mib=size),
+                dict(workload='MixGraph', keys=100000000, cache_gib=8, segment_mib=size),
                 workers=workers, distributors=distributors))
     return points
 

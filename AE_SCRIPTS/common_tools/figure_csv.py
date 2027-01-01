@@ -11,10 +11,10 @@ def read(path):
 
 def collect(directory, config):
     combined, averages = [], []
-    multi = config['db'] == 'all'
+    nested = config['db'] == 'all' or 'databases' in config
     for db in config.get('databases', [config['db']]):
-        base = directory / db if multi else directory
-        source = json.loads((base / 'config.json').read_text()) if multi else config
+        base = directory / db if nested else directory
+        source = json.loads((base / 'config.json').read_text()) if nested else config
         points = {p['point_directory']: p for p in source['plan']}
         samples = read(base / 'summary.csv')
         if len(samples) != len(source['plan']):
@@ -24,7 +24,7 @@ def collect(directory, config):
             path = Path(row['run_directory'])
             if row.get('cache_bytes'):
                 capacity[path.parts[0]] = int(row['cache_bytes']) / 2**30
-            if multi:
+            if nested:
                 combined.append(dict(row, db=db, run_directory=str(db / path)))
         for folder, point in points.items():
             average, = read(base / folder / 'avg.csv')
@@ -81,7 +81,13 @@ def figure_tables(directory):
     config = json.loads((directory / 'config.json').read_text())
     figure = config['figure']
     if figure in ('fig15', 'fig16'):
-        yield figure, timeline(directory, figure)
+        base = directory
+        if 'databases' in config:
+            db = config['db']
+            base = directory / db
+            yield 'summary', [dict(row, db=db, run_directory=str(Path(db) / row['run_directory']))
+                              for row in read(base / 'summary.csv')]
+        yield figure, timeline(base, figure)
         return
 
     combined, rows = collect(directory, config)
@@ -89,15 +95,15 @@ def figure_tables(directory):
         yield 'summary', combined
     if figure in ('fig5_7_8', 'fig9_10'):
         latency = [dict(r) for r in rows if r['db'] != 'splinterdb'
-                   and (r['workload'].endswith('-zipf') or r['workload'] == 'mixgraph')
+                   and (r['workload'].endswith('-zipf') or r['workload'] == 'MixGraph')
                    and r.get('latency_avg_ms') and r.get('latency_p99_ms')
                    and (figure == 'fig9_10' or int(r['cache_gib']) == 8)]
         for row in latency:
             row['mean_us'] = float(row['latency_avg_ms']) * 1000
             row['p99_us'] = float(row['latency_p99_ms']) * 1000
         if figure == 'fig5_7_8':
-            tables = {5: [r for r in rows if r['workload'] != 'mixgraph'],
-                      7: [r for r in rows if r['workload'] == 'mixgraph'], 8: latency}
+            tables = {5: [r for r in rows if r['workload'] != 'MixGraph'],
+                      7: [r for r in rows if r['workload'] == 'MixGraph'], 8: latency}
         else:
             tables = {9: rows, 10: latency}
     else:

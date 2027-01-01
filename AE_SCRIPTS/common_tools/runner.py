@@ -23,7 +23,7 @@ from common_tools.figure_csv import figure_tables
 
 AE_SCRIPTS = next(p for p in Path(__file__).resolve().parents if p.name == 'AE_SCRIPTS')
 TMP_REPO = AE_SCRIPTS.parent
-TMP_RESULT = AE_SCRIPTS / 'stellardb/results'
+TMP_RESULT = AE_SCRIPTS / 'results'
 TOOLS = AE_SCRIPTS / 'common_tools'
 BENCHMARK_LOCK = Path('/tmp/stellardb-ae.lock')
 PERF_METRIC = ['throughput_rps', 'latency_avg_ms', 'latency_p99_ms']
@@ -38,14 +38,28 @@ def positive(value):
     return value
 
 
-class WorkloadParser(argparse.ArgumentParser):
+class DatabaseParser(argparse.ArgumentParser):
     def parse_known_args(self, args=None, namespace=None):
-        from common_tools.backends import DATABASES, module
+        from common_tools.backends import databases_for, default_database
+        parsed, remaining = super().parse_known_args(args, namespace)
+        # Keep omission distinguishable from an explicit --db when resuming.
+        if parsed.db is None and not parsed.resume:
+            parsed.db = default_database(parsed.figure)
+        supported = databases_for(parsed.figure)
+        if parsed.db == 'all' and len(supported) == 1:
+            parsed.db = supported[0]
+        return parsed, remaining
+
+
+class WorkloadParser(DatabaseParser):
+    def parse_known_args(self, args=None, namespace=None):
+        from common_tools.backends import DATABASES, default_database, module
         selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-        selector.add_argument('--db', default='stellardb')
+        selector.add_argument('--db', default=default_database(self.get_default('figure')))
+        selector.add_argument('--legacy', action='store_true')
         selected_db, _ = selector.parse_known_args(args)
         db = 'rocksdb' if selected_db.db == 'all' else selected_db.db
-        groups = getattr(module(db), 'WORKLOAD_GROUPS', {}) if db in DATABASES else {}
+        groups = getattr(module(db), 'WORKLOAD_GROUPS', {}) if selected_db.legacy and db in DATABASES else {}
         choices = list(groups) or self.default_workloads
         self.workload_option.choices = choices
         self.workload_option.help = 'Select workloads; default: ' + ', '.join(choices)
@@ -53,7 +67,7 @@ class WorkloadParser(argparse.ArgumentParser):
 
 
 def argument_parser(figure, description, workloads=None):
-    parser = (WorkloadParser if workloads is not None else argparse.ArgumentParser)(description=description)
+    parser = (WorkloadParser if workloads is not None else DatabaseParser)(description=description)
     if workloads is not None:
         parser.default_workloads = workloads
         parser.workload_option = parser.add_argument('--workloads', nargs='+')
@@ -88,6 +102,8 @@ def selected(args, name, choices, default=None):
 
 def selected_workloads(args, choices, default=None):
     from common_tools.backends import module
+    if not getattr(args, 'legacy', False):
+        return selected(args, 'workloads', choices, default)
     if args.workloads is None and default is not None:
         return selected(args, 'workloads', choices, default)
     if args.db == 'all':
@@ -503,14 +519,12 @@ def execute(args, points, *, repeat=None):
         if session and (manifest['figure'] != figure or manifest.get('db', 'stellardb') != db):
             raise ValueError('Resume directory belongs to a different figure or database.')
         multi = db == 'all'
-        if multi and len(supported) < 2:
-            raise ValueError('--db all supports Fig5/7/8, Fig9/10 and Fig11.')
         if multi and (args.repo or args.db_root):
             raise ValueError('--repo and --db-root apply to single-database runs only.')
-        base = TMP_RESULT if multi else AE_SCRIPTS / db / 'results'
-        target = session or result_path(args.output_dir) or base
+        nested = not session or multi or 'databases' in manifest
+        target = session or result_path(args.output_dir) or TMP_RESULT
         preview = target if session or args.output_dir else target / (figure + '_<ID>')
-        databases = manifest.get('databases', supported) if multi else [db]
+        databases = manifest.get('databases', supported if multi else [db])
         for name in databases:
             if name not in supported:
                 raise ValueError(f'{name} does not support {figure}.')
@@ -518,14 +532,14 @@ def execute(args, points, *, repeat=None):
         for name in databases:
             child = argparse.Namespace(**vars(args))
             child.db = name
-            child.resume = session / name if session and multi else session
+            child.resume = session / name if session and nested else session
             config = manifest or None
-            if multi and child.resume:
+            if nested and child.resume:
                 config = json.loads((child.resume / 'config.json').read_text())
             backend, plan, rows = plan_database(child, figure, points, config)
             if args.dry_run:
                 print(f'[{name}]')
-                preview_plan(backend, figure, preview / name if multi else preview, plan, len(rows))
+                preview_plan(backend, figure, preview / name if nested else preview, plan, len(rows))
             else:
                 hashes = validate_run(backend, figure, plan, target) if len(rows) < len(plan) else None
                 jobs.append((backend, plan, rows, config, hashes))
@@ -533,35 +547,26 @@ def execute(args, points, *, repeat=None):
             print(f'CSV: {preview}')
             return session
 
-        if multi and not session:
+        if not session:
             session = new_session(target, figure, args.output_dir)
         pending = []
         for backend, plan, rows, config, hashes in jobs:
             if hashes is None:
                 continue
-            if multi and not config:
+            if nested and not config:
                 backend.args.output_dir = session / backend.name
-            destination = session / backend.name if multi else target
+            destination = session / backend.name if nested else target
             folder = prepare_session(backend, figure, plan, destination, config, hashes)
             pending.append((backend, folder, plan, rows))
-            if not multi:
+            if not nested:
                 session = folder
-        if multi and not args.resume:
-            write_json(session / 'config.json', dict(figure=figure, db='all',
+        if not args.resume:
+            write_json(session / 'config.json', dict(figure=figure, db=db,
                        databases=[job[0].name for job in jobs]))
         for backend, folder, plan, rows in pending:
             print(f'[{backend.name}]', flush=True)
             run_plan(backend, folder, plan, rows)
-        scripts = ['_common.py']
         for table, rows in figure_tables(session):
             write_csv(session / f'{table}.csv', rows)
-            if table.startswith('fig'):
-                scripts.append(f'plot{table[3:]}.py')
-        plots = session / 'plot'
-        plots.mkdir(exist_ok=True)
-        result_permissions(plots)
-        for name in scripts:
-            shutil.copyfile(AE_SCRIPTS / 'plot' / name, plots / name)
-            result_permissions(plots / name)
         print(f'Complete: {session}', flush=True)
         return session

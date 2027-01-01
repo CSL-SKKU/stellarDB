@@ -3,9 +3,7 @@ import argparse
 import csv
 import os
 from pathlib import Path
-import shutil
 import sys
-import tempfile
 
 # Support the historical direct entry point as well as the common dispatcher.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -103,8 +101,9 @@ def main(argv=None):
     if args.dry_run:
         print('Official main; fresh retained DB per key count; no format or DB deletion.')
         print(f'Keys: {counts}; repetitions: {args.repeat}; cycles per repetition: {args.cycles}; drop caches: {args.drop_caches}')
-        out = args.out or common.TMP_RESULT / (SCRIPT + '_<ID>')
-        print(f'Results: {out}\nSummary: {out / "summary.csv"}')
+        session = args.out or common.TMP_RESULT / (SCRIPT + '_<ID>')
+        out = session / 'stellardb'
+        print(f'Results: {session}\nSummary: {out / "summary.csv"}')
         for count in counts:
             point = out / point_name(count)
             print('Point:', point, 'Average:', point / 'avg.csv')
@@ -126,14 +125,10 @@ def run_selected(args, counts):
     root = (args.database or args.db_root).absolute()
     if root == storage.MOUNT or storage.MOUNT in root.parents:
         storage.check_mount()
-    if args.out is None:
-        common.TMP_RESULT.mkdir(parents=True, exist_ok=True)
-        out = Path(tempfile.mkdtemp(prefix=SCRIPT + '_', dir=common.TMP_RESULT))
-    else:
-        out = args.out.absolute()
-        common.check_result_target(out)
-        out.mkdir(parents=True)
-    database = root if args.database else root / out.name
+    session = common.new_session(common.result_path(args.out) or common.TMP_RESULT, SCRIPT, args.out)
+    out = session / 'stellardb'
+    out.mkdir()
+    database = root if args.database else root / session.name
     database.mkdir(parents=True, exist_ok=False)
     common.result_permissions(out)
     fields = ['keys', 'keys_millions', 'repeat', 'cycle', *RECOVERY_FIELDS, 'run_directory']
@@ -142,8 +137,7 @@ def run_selected(args, counts):
     common.write_json(out / 'config.json', dict(keys=counts, cycles=args.cycles, repeat=args.repeat,
         drop_caches=args.drop_caches, database=str(database), binary=str(args.binary),
         binary_sha256=common.digest(args.binary)))
-    shutil.copy2(common.AE_SCRIPTS / 'plot/plot_recovery.py', out / 'plot.py')
-    print(f'Results: {out}\nDatabase: {database}', flush=True)
+    print(f'Results: {session}\nSummary: {out / "summary.csv"}\nDatabase: {database}', flush=True)
     try:
         for count in counts:
             label = point_name(count)
@@ -159,7 +153,7 @@ def run_selected(args, counts):
     finally:
         for path in out.rglob('*'):
             common.result_permissions(path)
-    print(f'Complete: {out}')
+    print(f'Complete: {session}')
     return 0
 
 

@@ -16,12 +16,12 @@ from . import ycsb
 WORKLOAD_THREADS = {
     'C-zipf': 240, 'A-zipf': 240, 'B-zipf': 240, 'E-zipf': 60,
     'C-unif': 480, 'A-unif': 480, 'B-unif': 120, 'E-unif': 60,
-    'mixgraph': 120,
+    'MixGraph': 120,
 }
 
 WORKLOAD_GROUPS = {
     'YCSB': [letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'CABE'],
-    'MixGraph': ['mixgraph'],
+    'MixGraph': ['MixGraph'],
 }
 
 
@@ -132,9 +132,9 @@ class Adapter(Backend):
             return names, plan
         names, _ = prepare_plan(points, 1)
         if figure == 'fig9_10':
-            sequences = [['C-zipf', 'A-zipf', 'B-zipf', 'E-zipf', 'mixgraph']]
+            sequences = [['C-zipf', 'A-zipf', 'B-zipf', 'E-zipf', 'MixGraph']]
         else:
-            sequences = [[letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'CABE'], ['mixgraph']]
+            sequences = [[letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'CABE'], ['MixGraph']]
         if self.independent_workloads:
             self.plan_order = 'Fresh DB and load per workload, cache size and repetition.'
         caches = list(dict.fromkeys(p['benchmark']['cache_gib'] for p in points))
@@ -245,7 +245,7 @@ class Adapter(Backend):
         env = {'CAPACITY': str(self.cache_bytes(point))}
         stages = []
         if point.get('paper_new_database', True):
-            stages.append(('load', 'mixgraph', '-load'))
+            stages.append(('load', 'MixGraph', '-load'))
         stages += [(f'prepare_{i}_{name}', name, '-t')
                    for i, name in enumerate(point.get('paper_predecessors', []))]
         stages.append(('run', b['workload'], '-t'))
@@ -268,7 +268,7 @@ class Adapter(Backend):
             elif self.independent_workloads:
                 requests = b['keys']
             else:
-                requests = 5000000 if name == 'mixgraph' else 2000000 if name.startswith('E-') else 100000000
+                requests = 5000000 if name == 'MixGraph' else 2000000 if name.startswith('E-') else 100000000
             (out / (step['phase'] + '.properties')).write_text(ycsb.properties(
                 dict(workload=name, items=b['keys'], requests=requests)))
 

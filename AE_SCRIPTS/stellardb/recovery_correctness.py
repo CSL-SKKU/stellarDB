@@ -3,7 +3,6 @@ import argparse
 import csv
 from pathlib import Path
 import sys
-import tempfile
 
 # Support the historical direct entry point as well as the common dispatcher.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,8 +12,8 @@ SCRIPT = Path(__file__).stem
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--keys', type=int, default=10000)
-    parser.add_argument('--cycles', type=int, default=50)
+    parser.add_argument('--keys', type=int, default=10000000)
+    parser.add_argument('--cycles', type=int, default=100)
     parser.add_argument('--repeat', type=common.positive, default=1)
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--maintenance', choices=['off', 'rebal', 'prune', 'reins', 'all'], default='all')
@@ -29,21 +28,19 @@ def main(argv=None):
     out = common.result_path(args.output_dir)
     if args.dry_run:
         session = out or common.TMP_RESULT / (SCRIPT + '_<ID>')
-        print(f'Results: {session}\nPoint: {session / name}\nAverage: {session / name / "avg.csv"}')
+        point = session / 'stellardb' / name
+        print(f'Results: {session}\nPoint: {point}\nAverage: {point / "avg.csv"}')
         for repeat in range(1, args.repeat + 1):
-            print('Repetition:', session / name / f'repeat_{repeat}')
+            print('Repetition:', point / f'repeat_{repeat}')
         return 0
     common.check_result_target(out)
     sys.path.insert(0, str(args.repo.resolve() / 'test'))
     import run_crash_random
 
     with common.experiment_lock():
-        if out is None:
-            common.TMP_RESULT.mkdir(parents=True, exist_ok=True)
-            out = Path(tempfile.mkdtemp(prefix=SCRIPT + '_', dir=common.TMP_RESULT))
-        else:
-            common.check_result_target(out)
-            out.mkdir(parents=True)
+        session = common.new_session(out or common.TMP_RESULT, SCRIPT, out)
+        out = session / 'stellardb'
+        out.mkdir()
         point = out / name
         point.mkdir()
         common.result_permissions(out)
@@ -53,7 +50,7 @@ def main(argv=None):
         common.write_json(out / 'launcher-command.json', [sys.executable, *sys.argv])
         common.write_csv(out / 'summary.csv', [], [*settings, 'repeat', 'cycle', 'run_directory'])
         rows, completed = [], []
-        print(f'Results: {out}', flush=True)
+        print(f'Results: {session}\nSummary: {out / "summary.csv"}', flush=True)
         try:
             for repeat in range(1, args.repeat + 1):
                 measurement = point / f'repeat_{repeat}'
@@ -80,7 +77,7 @@ def main(argv=None):
         finally:
             for path in out.rglob('*'):
                 common.result_permissions(path)
-        print(f'Complete: {out}')
+        print(f'Complete: {session}')
     return 0
 
 if __name__ == '__main__':

@@ -6,14 +6,14 @@ def draw(rows):
     metric, scale = throughput(rows)
     sizes = sorted({int(r['record_bytes']) for r in rows})
     fig, ax = plt.subplots(figsize=(7.07, 2.8))
-    names = ['C-zipf', 'A-zipf', 'E-zipf', 'mixgraph', 'C-unif', 'A-unif', 'E-unif']
+    names = ['C-zipf', 'A-zipf', 'E-zipf', 'MixGraph', 'C-unif', 'A-unif', 'E-unif']
     for i, name in enumerate(names):
         values = {int(r['record_bytes']): float(r[metric])/scale for r in rows if r['workload'] == name}
         if not values:
             continue
-        label = name.replace('-zipf', ' Zipfian').replace('-unif', ' Uniform').replace('mixgraph', 'Mixgraph')
+        label = name.replace('-zipf', ' Zipfian').replace('-unif', ' Uniform')
         color = COLORS['rocksdb' if i<3 else 'stellardb' if i==3 else 'kvell']
-        marker = {'A': '^', 'C': 'o', 'E': 's', 'm': 'x'}[name[0]]
+        marker = {'A': '^', 'C': 'o', 'E': 's', 'M': 'x'}[name[0]]
         ax.plot(range(len(sizes)), [values.get(n, np.nan) for n in sizes], color=color,
                 marker=marker, markersize=7, markerfacecolor='none',
                 markeredgewidth=1.6, linewidth=1.65, linestyle='-.' if i>=4 else '-', label=label)

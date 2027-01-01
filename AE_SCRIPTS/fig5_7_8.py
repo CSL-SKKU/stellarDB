@@ -7,7 +7,7 @@ REPEAT = 1
 WORKLOADS = None  # e.g. ['C-zipf']
 CACHE_GIB = None  # e.g. [8]
 
-ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'A-unif', 'B-unif', 'C-unif', 'E-unif', 'mixgraph']
+ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'A-unif', 'B-unif', 'C-unif', 'E-unif', 'MixGraph']
 ALL_CACHE_GIB = [2, 4, 8, 16, 32, 64]
 
 

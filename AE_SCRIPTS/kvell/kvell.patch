@@ -549,18 +549,58 @@ index 539546f..0f49595 100644
     add_time_in_payload(callback, 1);
  }
 diff --git a/utils.c b/utils.c
-index 6eeb221..5eaf4dc 100644
+index 6eeb221..6acc42a 100644
 --- a/utils.c
 +++ b/utils.c
-@@ -55,7 +55,7 @@ void pin_me_on(int core) {
+@@ -47,18 +47,46 @@ void shuffle(size_t *array, size_t n) {
+    }
+ }
+ 
++static pthread_once_t pinning_once = PTHREAD_ONCE_INIT;
++static int pinning_cpus[CPU_SETSIZE];
++static int pinning_cpu_count;
++
++static void init_pinning_cpus(void) {
++   cpu_set_t allowed;
++   int s = pthread_getaffinity_np(pthread_self(), sizeof(allowed), &allowed);
++   if(s != 0)
++      die("Cannot read CPU affinity: %s\n", strerror(s));
++
++   /* Preserve logical pinning order within the numactl/taskset CPU mask.
++    * On the original node 0 (0, 2, ..., 126), slot n still maps to 2*n.
++    * Cache the mask before any pinning: later threads may inherit a singleton.
++    */
++   for(int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
++      if(CPU_ISSET(cpu, &allowed))
++         pinning_cpus[pinning_cpu_count++] = cpu;
++   }
++   if(pinning_cpu_count == 0)
++      die("No CPUs available for pinning\n");
++}
++
+ void pin_me_on(int core) {
+    if(!PINNING)
+       return;
+ 
++   if(core < 0)
++      die("Invalid pinning slot %d\n", core);
++   pthread_once(&pinning_once, init_pinning_cpus);
++   /* Match StellarDB's round-robin reuse when fewer CPUs are available. */
++   int cpu = pinning_cpus[core % pinning_cpu_count];
++
+    cpu_set_t cpuset;
     pthread_t thread = pthread_self();
  
     CPU_ZERO(&cpuset);
 -   CPU_SET(core, &cpuset);
-+   CPU_SET(core*2, &cpuset);
++   CPU_SET(cpu, &cpuset);
  
     int s = pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
     if (s != 0)
+-      die("Cannot pin thread on core %d\n", core);
++      die("Cannot pin thread on core %d: %s\n", cpu, strerror(s));
+ 
+ }
 diff --git a/workload-common.c b/workload-common.c
 index 3cf19ff..e145f7a 100644
 --- a/workload-common.c

@@ -7,7 +7,7 @@ REPEAT = 1
 WORKLOADS = ['A-zipf', 'C-zipf']
 KEYS_MILLIONS = None  # e.g. [100]
 
-ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'mixgraph']
+ALL_WORKLOADS = ['A-zipf', 'B-zipf', 'C-zipf', 'E-zipf', 'MixGraph']
 ALL_KEYS_MILLIONS = [20, 40, 60, 80, 100]
 
 

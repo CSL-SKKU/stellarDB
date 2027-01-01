@@ -17,7 +17,7 @@ def add_arguments(parser):
 
 
 def workload(name):
-    if name == 'mixgraph':
+    if name == 'MixGraph':
         return 'dbbench', 'dbbench_prefix_dist', 100000000
     bench = 'ycsb_' + name.lower().replace('-zipf', '_zipfian').replace('-unif', '_uniform').replace('-latest', '_latest')
     return 'ycsb', bench, 2000000 if name.startswith('E-') else 100000000

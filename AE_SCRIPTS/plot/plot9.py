@@ -8,7 +8,7 @@ from matplotlib.ticker import FormatStrFormatter, MaxNLocator, MultipleLocator
 def draw(rows):
     metric, scale = throughput(rows)
     names = [w for w in WORKLOADS if any(r['workload'] == w for r in rows)]
-    labels = ['MixGraph' if w == 'mixgraph' else w[0]+' Zipfian' for w in names]
+    labels = ['MixGraph' if w == 'MixGraph' else w[0]+' Zipfian' for w in names]
     dbs = engines(rows)
     fig, ax = plt.subplots(figsize=(7.07, 1.93))
     fig.subplots_adjust(left=.13, right=.995, top=.98, bottom=.20)

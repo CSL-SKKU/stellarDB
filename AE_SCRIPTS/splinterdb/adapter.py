@@ -14,7 +14,7 @@ def add_arguments(parser):
 
 
 def trace_name(workload):
-    if workload == 'mixgraph':
+    if workload == 'MixGraph':
         return 'my_mixgraph_small'
     letter, distribution = workload.split('-')
     return 'my_ycsb_' + distribution + '_' + letter.lower()

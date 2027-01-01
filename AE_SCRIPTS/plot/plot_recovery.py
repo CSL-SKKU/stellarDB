@@ -26,6 +26,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', nargs='?', type=Path, default=Path(__file__).resolve().parent)
     directory = parser.parse_args(argv).directory.resolve()
+    if (directory / 'stellardb' / 'summary.csv').is_file():
+        directory = directory / 'stellardb'
     plt.rcParams.update({'font.family': 'sans-serif', 'pdf.fonttype': 42, 'ps.fonttype': 42,
                          'font.sans-serif': ['Nimbus Sans', 'Liberation Sans', 'Arial', 'DejaVu Sans'],
                          'axes.axisbelow': True, 'axes.linewidth': .6})

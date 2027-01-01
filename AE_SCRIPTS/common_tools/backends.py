@@ -19,10 +19,16 @@ def databases_for(figure):
     return tuple(name for name in DATABASES if figure in module(name).Adapter.figures)
 
 
+def default_database(figure):
+    databases = databases_for(figure)
+    return 'all' if len(databases) > 1 else databases[0]
+
+
 def add_arguments(parser, figure):
     databases = databases_for(figure)
-    choices = (*databases, 'all') if len(databases) > 1 else databases
-    parser.add_argument('--db', choices=choices, help='Default: stellardb.')
+    choices = (*databases, 'all')
+    parser.add_argument('--db', choices=choices,
+                        help=f'Default: {default_database(figure)}; resume uses the saved session DB.')
     for name in databases:
         module(name).add_arguments(parser.add_argument_group(name + ' options'))
 
@@ -84,7 +90,7 @@ class Backend:
         b = p['benchmark']
         name = b['workload']
         b.setdefault('requests', 2000000 if name.startswith('E-') else
-                     5000000 if name == 'mixgraph' and self.name in ('splinterdb', 'rocksdb') else 100000000)
+                     5000000 if name == 'MixGraph' and self.name in ('splinterdb', 'rocksdb') else 100000000)
         return p
 
     def configuration(self):

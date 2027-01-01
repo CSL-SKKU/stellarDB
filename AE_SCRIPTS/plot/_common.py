@@ -15,7 +15,7 @@ COLORS = dict(zip(ENGINES, ['#E05A47', '#E8A03C', '#3CA6A6', '#012E3F']))
 ALT_COLORS = dict(zip(ENGINES, ['#DF6351', '#E8A03C', '#48A8A7', '#073847']))
 STAR = MarkerPath([(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)],
                   [MarkerPath.MOVETO, MarkerPath.LINETO]*4)
-WORKLOADS = [letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'ABCE'] + ['mixgraph']
+WORKLOADS = [letter + '-' + dist for dist in ('zipf', 'unif') for letter in 'ABCE'] + ['MixGraph']
 
 
 def run(number, draw):
@@ -27,7 +27,8 @@ def run(number, draw):
         root = Path(__file__).resolve().parents[1]
         source = root / filename
         if not source.is_file():
-            source = max(root.glob(f'*/results/*/{filename}'), key=lambda p: p.stat().st_mtime_ns, default=None)
+            candidates = [*root.glob(f'results/*/{filename}'), *root.glob(f'*/results/*/{filename}')]
+            source = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
     elif source.is_dir():
         source = source / filename
     if not source or not source.is_file():
@@ -35,6 +36,9 @@ def run(number, draw):
     print(f'Reading {source}')
     with source.open(newline='') as stream:
         rows = list(csv.DictReader(stream))
+    for row in rows:
+        if row.get('workload') == 'mixgraph':
+            row['workload'] = 'MixGraph'
     if not rows:
         parser.error(f'No data in {source}')
     plt.rcParams.update({'font.family': 'sans-serif', 'pdf.fonttype': 42, 'ps.fonttype': 42,
@@ -83,7 +87,7 @@ def bars(ax, rows, keys, field, metric, width, divisor=1, palette=COLORS):
 
 def latency(rows):
     names = [w for w in WORKLOADS if any(r['workload'] == w for r in rows)]
-    labels = ['MixGraph' if w == 'mixgraph' else w[0]+' Zipfian' for w in names]
+    labels = ['MixGraph' if w == 'MixGraph' else w[0]+' Zipfian' for w in names]
     dbs = engines(rows)
     fig, ax = plt.subplots(figsize=(7.07, 1.93))
     fig.subplots_adjust(left=.13, right=.995, top=.98, bottom=.29)

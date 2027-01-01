@@ -12,7 +12,7 @@ def add_arguments(parser):
 
 
 def parse_metrics(text, workload, requests):
-    if workload == 'mixgraph':
+    if workload == 'MixGraph':
         label = 'DB_BENCH - Prefix Dist'
     else:
         distribution = 'Zipf' if workload.endswith('-zipf') else '(?:Uniform|Unif)'
@@ -59,7 +59,7 @@ class Adapter(Backend):
     def binary(self, point):
         b = point['benchmark']
         workload = b['workload']
-        if workload == 'mixgraph':
+        if workload == 'MixGraph':
             suffix = 'DBBENCH_12L'
         else:
             letter, distribution = workload.split('-')
@@ -83,7 +83,7 @@ class Adapter(Backend):
 
     def steps(self, point, out, session):
         name = point['benchmark']['workload']
-        workers = 48 if name.startswith('E-') or name == 'mixgraph' else 60
+        workers = 48 if name.startswith('E-') or name == 'MixGraph' else 60
         return [dict(phase='run', argv=self.numa() + [str(self.binary(point)), '1', str(workers)])]
 
     def read_rows(self, out, point):

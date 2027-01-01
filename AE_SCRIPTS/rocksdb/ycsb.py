@@ -7,7 +7,7 @@ import tempfile
 
 def properties(spec):
     name = spec['workload']
-    if name == 'mixgraph':
+    if name == 'MixGraph':
         distribution = 'mixgraph'
         ratios = ('0.83', '0.14', '0.03', '0')
     else:
